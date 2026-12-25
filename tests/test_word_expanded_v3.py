@@ -37,6 +37,7 @@ from recognition.word_body_model import (
     DEFAULT_BODY_V5_MODEL,
     DEFAULT_BODY_V6_MODEL,
     DEFAULT_BODY_V7_MODEL,
+    DEFAULT_BODY_V8_MODEL,
     DEFAULT_BODY_WORD_MODEL,
     default_body_word_model,
 )
@@ -177,6 +178,7 @@ def test_published_body_v3_model_artifacts_evaluation_and_rollbacks():
         pytest.skip("Local word_signs_body_v3 model artifact is not fitted in this workspace.")
 
     expected_default = (
+        DEFAULT_BODY_V8_MODEL if (DEFAULT_BODY_V8_MODEL / "model.json").is_file() else
         DEFAULT_BODY_V7_MODEL if (DEFAULT_BODY_V7_MODEL / "model.json").is_file() else
         DEFAULT_BODY_V6_MODEL if (DEFAULT_BODY_V6_MODEL / "model.json").is_file() else
         DEFAULT_BODY_V5_MODEL if (DEFAULT_BODY_V5_MODEL / "model.json").is_file() else

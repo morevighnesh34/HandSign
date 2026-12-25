@@ -225,6 +225,8 @@ def _fit_expert(
     quad_scale: float = 0.0,
     proto_weight: float = 0.0,
     proto_gamma: float = 2.0,
+    proto_k: int = 1,
+    neutral_unseen: bool = False,
     include_other_prototypes: bool = False,
 ) -> ChannelExpert:
     scaler = StandardScaler()
@@ -273,6 +275,8 @@ def _fit_expert(
         quad_scale=quad_scale,
         proto_weight=proto_weight,
         proto_gamma=proto_gamma,
+        proto_k=proto_k,
+        neutral_unseen=neutral_unseen,
     )
 
 
@@ -301,6 +305,8 @@ def _fit_candidate(
     quad_scale: float = 0.0,
     proto_weight: float = 0.0,
     proto_gamma: float = 2.0,
+    proto_k: int = 1,
+    neutral_unseen_pair: bool = False,
     include_other_prototypes: bool = False,
     spatial_corroborated: bool = False,
 ) -> BodyAwareWordModel:
@@ -333,6 +339,7 @@ def _fit_candidate(
         quad_scale=quad_scale,
         proto_weight=proto_weight,
         proto_gamma=proto_gamma,
+        proto_k=proto_k,
         include_other_prototypes=include_other_prototypes,
     )
     hand_active = _fit_expert(
@@ -343,7 +350,7 @@ def _fit_candidate(
     if len(pair_rows) >= 6 and len({r[1] for r in pair_rows}) >= 2:
         hand_pair = _fit_expert(
             "hand_pair", hp_cols, np.stack([r[0] for r in pair_rows]), np.asarray([r[1] for r in pair_rows]),
-            weight=w_pair, **expert_kw,
+            weight=w_pair, neutral_unseen=neutral_unseen_pair, **expert_kw,
         )
     face_expert = None
     if len(face_rows) >= 8 and len({r[1] for r in face_rows}) >= 2:
@@ -858,6 +865,7 @@ def train_body_words(
     benchmark_media: bool = False,
     curated_v4_grid: bool = False,
     curated_v7_grid: bool = False,
+    curated_v8_grid: bool = False,
 ) -> dict:
     if not validation_only and (output.exists() or output.is_symlink()):
         raise FileExistsError(f"Choose a new output directory: {output}.")
@@ -868,7 +876,7 @@ def train_body_words(
         dataset, parent, publisher_baseline, target_words, label_promotions,
     )
 
-    use_curated = curated_v4_grid or curated_v7_grid
+    use_curated = curated_v4_grid or curated_v7_grid or curated_v8_grid
     train_trials = [
         _extract_trial(e, r, dataset, holistic_cache, include_replay=use_curated,
                        target_words=target_words, label_promotions=label_promotions)
@@ -888,16 +896,24 @@ def train_body_words(
 
     # Hyperparameter & weight selection strictly on validation (never touching testing).
     candidates = []
-    if curated_v7_grid:
+    if curated_v8_grid:
         grid = [
-            (c_reg, weights, 0.06, 0.06, 0.85, 0.25, pw, 2.0)
+            (c_reg, (1.0, 0.9, 1.1, 1.1), 0.06, 0.06, 0.85, q_scale, pw, 2.0, pk, True)
+            for c_reg in (0.40, 0.50)
+            for q_scale in (0.25, 0.30)
+            for pw in (2.0, 2.5, 3.0)
+            for pk in (1, 2)
+        ]
+    elif curated_v7_grid:
+        grid = [
+            (c_reg, weights, 0.06, 0.06, 0.85, 0.25, pw, 2.0, 1, False)
             for c_reg in (0.40, 0.50, 0.80)
             for pw in (1.5, 2.0, 2.5)
             for weights in ((1.0, 0.9, 1.1, 1.1), (1.0, 1.0, 1.3, 1.2))
         ]
     elif curated_v4_grid:
         grid = [
-            (c_reg, weights, wm, om, bp, q_scale, 1.5, 2.0)
+            (c_reg, weights, wm, om, bp, q_scale, 1.5, 2.0, 1, False)
             for q_scale, c_vals in ((0.0, (0.22, 0.30)), (0.15, (0.20,)), (0.20, (0.20,)), (0.25, (0.18,)))
             for c_reg in c_vals
             for bp in (0.85,)
@@ -906,7 +922,7 @@ def train_body_words(
         ]
     elif len(target_words) > 6:
         grid = [
-            (c_reg, weights, wm, om, bp, 0.0, 0.0, 2.0)
+            (c_reg, weights, wm, om, bp, 0.0, 0.0, 2.0, 1, False)
             for c_reg in (0.5, 1.0, 2.0)
             for weights in ((1.0, 0.9, 1.1, 1.1), (1.0, 1.1, 1.3, 1.3))
             for wm in (0.10, 0.12)
@@ -915,15 +931,16 @@ def train_body_words(
         ]
     else:
         grid = [
-            (c_reg, weights, 0.12, 0.08, 1.0, 0.0, 0.0, 2.0)
+            (c_reg, weights, 0.12, 0.08, 1.0, 0.0, 0.0, 2.0, 1, False)
             for c_reg in (0.25, 0.5, 1.0, 2.0)
             for weights in ((1.0, 0.9, 1.1, 1.1), (1.0, 1.1, 1.3, 1.3), (0.8, 1.0, 1.2, 1.2), (1.0, 1.0, 1.4, 1.2))
         ]
-    for c_reg, weights, wm, om, bp, q_scale, pw, pg in grid:
+    for c_reg, weights, wm, om, bp, q_scale, pw, pg, pk, nup in grid:
         raw = _fit_candidate(
             fit_trials, target_words=target_words, feature_set=feature_set,
             c_reg=c_reg, weights=weights, word_margin=wm, other_margin=om, balance_power=bp,
             quad_scale=q_scale, proto_weight=pw, proto_gamma=pg,
+            proto_k=pk, neutral_unseen_pair=nup,
             include_other_prototypes=use_curated, spatial_corroborated=use_curated,
         )
         calibrated = _calibrate_on_validation(raw, val_trials, strict_curated=use_curated)
@@ -935,16 +952,16 @@ def train_body_words(
         macro_live = val_live["macro_f1"] if len(target_words) > 6 else sum(v["accuracy"] for v in val_live["per_word"].values()) / len(target_words)
         causal_pref_rate = val_pref["causal_live_accepted"] / max(1, val_pref["total_targets"])
         iso_pref_rate = val_pref["isolated_accepted"] / max(1, val_pref["total_targets"])
-        if curated_v7_grid:
+        if curated_v7_grid or curated_v8_grid:
             score = ((macro_live + macro_iso) - 0.04 * max(0, false_accepts - 6), -false_accepts, val_live["target_correct"] + val_iso["target_correct"], -c_reg)
         elif curated_v4_grid:
             score = (-max(0, false_accepts - 8), macro_live + macro_iso, -false_accepts, val_live["target_correct"] + val_iso["target_correct"], -c_reg)
         else:
             score = (-false_accepts, 2.0 * macro_live + macro_iso - 2.0 * causal_pref_rate, -causal_pref_rate, -iso_pref_rate, -c_reg)
-        candidates.append((score, (c_reg, weights, wm, om, bp, q_scale, pw, pg), calibrated, val_iso, val_live, val_pref))
+        candidates.append((score, (c_reg, weights, wm, om, bp, q_scale, pw, pg, pk, nup), calibrated, val_iso, val_live, val_pref))
 
     best = max(candidates, key=lambda item: item[0])
-    _, (best_c, best_weights, best_wm, best_om, best_bp, best_qs, best_pw, best_pg), model, val_iso, val_live, val_pref = best
+    _, (best_c, best_weights, best_wm, best_om, best_bp, best_qs, best_pw, best_pg, best_pk, best_nup), model, val_iso, val_live, val_pref = best
 
     report = {
         "dataset": str(dataset),
@@ -960,6 +977,7 @@ def train_body_words(
             "C": best_c, "weights": best_weights,
             "word_margin": best_wm, "other_margin": best_om, "balance_power": best_bp,
             "quad_scale": best_qs, "proto_weight": best_pw, "proto_gamma": best_pg,
+            "proto_k": best_pk, "neutral_unseen_pair": best_nup,
         },
         "coverage": {
             "training": _coverage_summary(train_trials),
@@ -1101,6 +1119,7 @@ if __name__ == "__main__":
     cli.add_argument("--benchmark-media", action="store_true")
     cli.add_argument("--curated-v4", action="store_true")
     cli.add_argument("--curated-v7", action="store_true")
+    cli.add_argument("--curated-v8", action="store_true")
     args = cli.parse_args()
     promotions = (
         dict(_parse_promotion(item) for item in args.promote)
@@ -1122,6 +1141,7 @@ if __name__ == "__main__":
         benchmark_media=args.benchmark_media,
         curated_v4_grid=args.curated_v4,
         curated_v7_grid=args.curated_v7,
+        curated_v8_grid=args.curated_v8,
     )
     print("Selected:", result["selected_hyperparameters"])
     for key in ("validation_isolated", "validation_live_replay", "testing_isolated", "testing_live_replay"):

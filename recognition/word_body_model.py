@@ -23,10 +23,13 @@ DEFAULT_BODY_V3_MODEL = model_path("trained", "word_signs_body_v3")
 DEFAULT_BODY_V5_MODEL = model_path("trained", "word_signs_body_v5")
 DEFAULT_BODY_V6_MODEL = model_path("trained", "word_signs_body_v6")
 DEFAULT_BODY_V7_MODEL = model_path("trained", "word_signs_body_v7")
+DEFAULT_BODY_V8_MODEL = model_path("trained", "word_signs_body_v8")
 
 
 def default_body_word_model() -> Path:
     """Return the preferred fitted body-aware Word Mode directory for live launch."""
+    if (DEFAULT_BODY_V8_MODEL / "model.json").is_file():
+        return DEFAULT_BODY_V8_MODEL
     if (DEFAULT_BODY_V7_MODEL / "model.json").is_file():
         return DEFAULT_BODY_V7_MODEL
     if (DEFAULT_BODY_V6_MODEL / "model.json").is_file():
@@ -65,6 +68,8 @@ class ChannelExpert:
     quad_scale: float = 0.0
     proto_weight: float = 0.0
     proto_gamma: float = 2.0
+    proto_k: int = 1
+    neutral_unseen: bool = False
 
     def __post_init__(self) -> None:
         if len(self.mean) != len(self.feature_names) or len(self.scale) != len(self.feature_names):
@@ -72,6 +77,8 @@ class ChannelExpert:
         expected_cols = len(self.feature_names) * (2 if self.quad_scale > 0.0 else 1)
         if self.coef.shape != (len(self.classes), expected_cols) or self.intercept.shape != (len(self.classes),):
             raise ValueError(f"Channel {self.name} linear weights shape mismatch.")
+        if self.proto_k < 1:
+            raise ValueError(f"Channel {self.name} proto_k must be >= 1.")
         if not (np.isfinite(self.mean).all() and np.isfinite(self.scale).all()
                 and np.isfinite(self.coef).all() and np.isfinite(self.intercept).all()):
             raise ValueError(f"Channel {self.name} contains non-finite parameters.")
@@ -90,7 +97,11 @@ class ChannelExpert:
             protos = self.prototypes.get(c)
             if protos is not None and len(protos):
                 diffs = protos - z[None, :]
-                min_mse_by_cls[c] = float(np.min(np.mean(diffs * diffs, axis=1)))
+                mses = np.mean(diffs * diffs, axis=1)
+                if self.proto_k > 1 and len(mses) >= self.proto_k:
+                    min_mse_by_cls[c] = float(np.mean(np.partition(mses, self.proto_k - 1)[:self.proto_k]))
+                else:
+                    min_mse_by_cls[c] = float(np.min(mses))
         if self.proto_weight > 0.0:
             proto_scores = np.array(
                 [
@@ -104,8 +115,8 @@ class ChannelExpert:
             logits = logits + self.proto_weight * proto_scores
         log_probs_vec = _log_softmax(logits)
         class_idx = {c: i for i, c in enumerate(self.classes)}
-        floor_log = float(np.min(log_probs_vec)) - 1.5
-        log_probs = {c: float(log_probs_vec[class_idx[c]]) if c in class_idx else floor_log for c in target_classes}
+        fill_log = float(np.mean(log_probs_vec)) if self.neutral_unseen else (float(np.min(log_probs_vec)) - 1.5)
+        log_probs = {c: float(log_probs_vec[class_idx[c]]) if c in class_idx else fill_log for c in target_classes}
         ood = {c: float(np.sqrt(min_mse_by_cls[c])) for c in target_classes if c in min_mse_by_cls}
         return log_probs, ood
 
@@ -126,6 +137,10 @@ class ChannelExpert:
         if self.proto_weight > 0.0:
             doc["proto_weight"] = self.proto_weight
             doc["proto_gamma"] = self.proto_gamma
+        if self.proto_k != 1:
+            doc["proto_k"] = self.proto_k
+        if self.neutral_unseen:
+            doc["neutral_unseen"] = True
         return doc
 
     @classmethod
@@ -143,6 +158,8 @@ class ChannelExpert:
             quad_scale=float(doc.get("quad_scale", 0.0)),
             proto_weight=float(doc.get("proto_weight", 0.0)),
             proto_gamma=float(doc.get("proto_gamma", 2.0)),
+            proto_k=int(doc.get("proto_k", 1)),
+            neutral_unseen=bool(doc.get("neutral_unseen", False)),
         )
 
 
