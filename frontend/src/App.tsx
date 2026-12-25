@@ -106,8 +106,8 @@ const DEFAULT_PIPELINE_METRICS: RuntimePipelineMetrics = {
 function normalizeLoadedSettings(loaded: StudioSettings): StudioSettings {
   const recommended = getDefaultTargetFps();
   const rawFps = Number.isFinite(loaded.targetFps) ? loaded.targetFps : recommended;
-  // Upgrade legacy 18 FPS default silently while keeping user-customized values within 8..30 FPS.
-  const upgradedFps = rawFps === 18 ? recommended : rawFps;
+  // Upgrade legacy 14/18 FPS defaults silently while keeping user-customized values within 8..30 FPS.
+  const upgradedFps = rawFps === 14 || rawFps === 18 ? recommended : rawFps;
   const aspectRatio: CameraAspectRatio =
     loaded.aspectRatio === '16:9' || loaded.aspectRatio === '4:3' || loaded.aspectRatio === '1:1'
       ? loaded.aspectRatio
@@ -364,9 +364,12 @@ export function HandSignStudioApp() {
   const pumpStatsRef = useRef({
     seq: 0,
     encodingInFlight: false,
+    pendingRepump: false,
     lastSentPerfMs: 0,
     lastSeenVideoTime: -1,
     lastSentVideoTime: -1,
+    lastSeenPresentedFrames: -1,
+    lastSentPresentedFrames: -1,
     cameraFrameTimes: [] as number[],
     processedFrameTimes: [] as number[],
     droppedFrames: 0,
@@ -694,9 +697,12 @@ export function HandSignStudioApp() {
     pumpStatsRef.current = {
       seq: 0,
       encodingInFlight: false,
+      pendingRepump: false,
       lastSentPerfMs: 0,
       lastSeenVideoTime: -1,
       lastSentVideoTime: -1,
+      lastSeenPresentedFrames: -1,
+      lastSentPresentedFrames: -1,
       cameraFrameTimes: [],
       processedFrameTimes: [],
       droppedFrames: 0,
@@ -886,12 +892,13 @@ export function HandSignStudioApp() {
         let vfcId: number | null = null;
         let lastObservedVideoEl: HTMLVideoElement | null = null;
 
+        type VideoFrameMeta = { presentedFrames?: number };
         type VideoWithVfc = HTMLVideoElement & {
-          requestVideoFrameCallback?: (cb: () => void) => number;
+          requestVideoFrameCallback?: (cb: (now: number, meta?: VideoFrameMeta) => void) => number;
           cancelVideoFrameCallback?: (id: number) => void;
         };
 
-        const pumpLatestFrame = () => {
+        const pumpLatestFrame = (presentedFrames?: number) => {
           if (pumpDisposed || launchSeq !== cameraLaunchSeqRef.current) return;
           const sock = socketRef.current;
           const activeEl = (fullscreenVideoRef.current?.srcObject
@@ -902,13 +909,22 @@ export function HandSignStudioApp() {
 
           const stats = pumpStatsRef.current;
           const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const hasPresented = typeof presentedFrames === 'number' && Number.isFinite(presentedFrames);
           const videoTime = activeEl.currentTime;
           const hasValidTime = Number.isFinite(videoTime);
-          const isNewCameraFrame = hasValidTime && videoTime !== stats.lastSeenVideoTime;
-          const hasUnsentFrame = !hasValidTime || videoTime !== stats.lastSentVideoTime;
+          // On Android WebView, HTMLVideoElement.currentTime can stall for ~100ms while requestVideoFrameCallback
+          // reports every real camera frame via metadata.presentedFrames.
+          const isNewPresentedFrame = hasPresented && presentedFrames !== stats.lastSeenPresentedFrames;
+          const isNewVideoTime = hasValidTime && videoTime !== stats.lastSeenVideoTime;
+          const isNewCameraFrame = isNewPresentedFrame || isNewVideoTime;
+          const hasUnsentFrame =
+            (hasPresented && presentedFrames !== stats.lastSentPresentedFrames) ||
+            (!hasPresented && (!hasValidTime || videoTime !== stats.lastSentVideoTime)) ||
+            (stats.pendingRepump && stats.lastSentPerfMs > 0);
 
           if (isNewCameraFrame) {
-            stats.lastSeenVideoTime = videoTime;
+            if (isNewPresentedFrame && hasPresented) stats.lastSeenPresentedFrames = presentedFrames!;
+            if (isNewVideoTime) stats.lastSeenVideoTime = videoTime;
             pipelineMetricsRef.current = {
               ...pipelineMetricsRef.current,
               cameraFps: updateRollingFps(stats.cameraFrameTimes, nowPerf),
@@ -917,20 +933,22 @@ export function HandSignStudioApp() {
           } else if (
             stats.lastSentPerfMs > 0 &&
             !hasUnsentFrame &&
-            nowPerf - stats.lastSentPerfMs < 110
+            nowPerf - stats.lastSentPerfMs < 75
           ) {
-            // Skip duplicate timestamps inside normal frame cadence while recovering if WebView freezes currentTime.
+            // Skip duplicate timestamps inside normal frame cadence while recovering if WebView stalls metadata.
             return;
           }
 
           const cappedTarget = Math.max(8, Math.min(streamProfile.maxFps, effectiveTargetFpsRef.current));
-          const minIntervalMs = Math.max(10, Math.floor(1000 / cappedTarget) - 6);
+          const minIntervalMs = Math.max(8, Math.floor(1000 / cappedTarget) - 10);
           if (nowPerf - stats.lastSentPerfMs < minIntervalMs) {
+            if (isNewCameraFrame) stats.pendingRepump = true;
             return;
           }
 
           if (!sock.canSendFrame() || stats.encodingInFlight) {
             if (isNewCameraFrame && hasUnsentFrame) {
+              stats.pendingRepump = true;
               stats.droppedFrames += 1;
               pipelineMetricsRef.current = {
                 ...pipelineMetricsRef.current,
@@ -941,14 +959,23 @@ export function HandSignStudioApp() {
           }
 
           stats.encodingInFlight = true;
+          stats.pendingRepump = false;
           stats.lastSentPerfMs = nowPerf;
           if (hasValidTime) stats.lastSentVideoTime = videoTime;
+          if (hasPresented) stats.lastSentPresentedFrames = presentedFrames!;
+          else if (stats.lastSeenPresentedFrames >= 0) stats.lastSentPresentedFrames = stats.lastSeenPresentedFrames;
           const seq = ++stats.seq;
           const sentEpochMs = Date.now();
           const canvas = captureCanvasRef.current;
           const workerEnc = asyncEncoderRef.current;
           const sendBuf = typeof sock.sendBinaryJpegBuffer === 'function' ? sock.sendBinaryJpegBuffer.bind(sock) : null;
           const sendBin = typeof sock.sendBinaryFrame === 'function' ? sock.sendBinaryFrame.bind(sock) : null;
+          const finishEncode = () => {
+            stats.encodingInFlight = false;
+            if (!pumpDisposed && stats.pendingRepump) {
+              pumpLatestFrame();
+            }
+          };
 
           if (workerEnc && sendBuf) {
             void workerEnc
@@ -969,9 +996,7 @@ export function HandSignStudioApp() {
                 }
               })
               .catch(() => {})
-              .finally(() => {
-                stats.encodingInFlight = false;
-              });
+              .finally(finishEncode);
           } else if (sendBin) {
             void captureVideoFrameJpegBlob(
               activeEl,
@@ -1002,9 +1027,7 @@ export function HandSignStudioApp() {
                 }
               })
               .catch(() => {})
-              .finally(() => {
-                stats.encodingInFlight = false;
-              });
+              .finally(finishEncode);
           } else {
             try {
               const dataUrl = captureVideoFrameJpeg(
@@ -1017,7 +1040,7 @@ export function HandSignStudioApp() {
                 sock.sendFrame(dataUrl, { seq, sentMs: sentEpochMs });
               }
             } finally {
-              stats.encodingInFlight = false;
+              finishEncode();
             }
           }
         };
@@ -1034,13 +1057,15 @@ export function HandSignStudioApp() {
           lastObservedVideoEl = activeEl;
           pumpStatsRef.current.lastSeenVideoTime = -1;
           pumpStatsRef.current.lastSentVideoTime = -1;
+          pumpStatsRef.current.lastSeenPresentedFrames = -1;
+          pumpStatsRef.current.lastSentPresentedFrames = -1;
           if (typeof activeEl.play === 'function') {
             void activeEl.play().catch(() => {});
           }
           if (typeof activeEl.requestVideoFrameCallback === 'function') {
-            const onVfc = () => {
+            const onVfc = (_now: number, meta?: VideoFrameMeta) => {
               if (pumpDisposed) return;
-              pumpLatestFrame();
+              pumpLatestFrame(meta?.presentedFrames);
               if (typeof activeEl.requestVideoFrameCallback === 'function') {
                 vfcId = activeEl.requestVideoFrameCallback(onVfc);
               }

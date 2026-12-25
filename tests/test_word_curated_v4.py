@@ -28,6 +28,7 @@ from recognition.word_body_model import (
     DEFAULT_BODY_V3_MODEL,
     DEFAULT_BODY_V5_MODEL,
     DEFAULT_BODY_V6_MODEL,
+    DEFAULT_BODY_V7_MODEL,
     BodyAwareWordModel,
     ChannelExpert,
     default_body_word_model,
@@ -273,7 +274,9 @@ def test_augment_training_live_windows_deduplicates_isolated_span() -> None:
 
 
 def test_default_word_model_remains_v3_and_local_v4_candidate_valid_when_present() -> None:
-    if (DEFAULT_BODY_V6_MODEL / "model.json").is_file():
+    if (DEFAULT_BODY_V7_MODEL / "model.json").is_file():
+        assert default_body_word_model() == DEFAULT_BODY_V7_MODEL
+    elif (DEFAULT_BODY_V6_MODEL / "model.json").is_file():
         assert default_body_word_model() == DEFAULT_BODY_V6_MODEL
     elif (DEFAULT_BODY_V5_MODEL / "model.json").is_file():
         assert default_body_word_model() == DEFAULT_BODY_V5_MODEL

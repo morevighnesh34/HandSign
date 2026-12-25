@@ -10,6 +10,17 @@ const HAND_EDGES: [number, number][] = [
   [5, 9], [9, 13], [13, 17],
 ];
 
+// Matches hand_tracking/face.py FACE_CONTOUR_SLICES: jaw, brows, eyes, nose bridge, outer mouth.
+const FACE_CONTOUR_SLICES: Array<[number, number, boolean]> = [
+  [0, 5, false],
+  [5, 8, false],
+  [8, 11, false],
+  [11, 15, true],
+  [15, 19, true],
+  [19, 25, false],
+  [25, 29, true],
+];
+
 const TIPS = new Set([4, 8, 12, 16, 20]);
 
 export interface RealLandmarkCanvasProps {
@@ -116,7 +127,20 @@ function drawLandmarksToCanvas(
   const face = landmarks.face;
   if (face) {
     ctx.save();
-    if (face.contour.length > 2) {
+    if (face.contour.length >= 29) {
+      ctx.strokeStyle = 'rgba(16, 185, 129, 0.55)';
+      ctx.lineWidth = 1.4;
+      FACE_CONTOUR_SLICES.forEach(([start, end, closed]) => {
+        ctx.beginPath();
+        for (let idx = start; idx < end; idx += 1) {
+          const [x, y] = px(face.contour[idx]);
+          if (idx === start) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        if (closed) ctx.closePath();
+        ctx.stroke();
+      });
+    } else if (face.contour.length > 2) {
       ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)';
       ctx.lineWidth = 1.4;
       ctx.beginPath();

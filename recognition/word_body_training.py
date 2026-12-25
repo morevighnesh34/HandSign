@@ -857,6 +857,7 @@ def train_body_words(
     validation_only: bool = False,
     benchmark_media: bool = False,
     curated_v4_grid: bool = False,
+    curated_v7_grid: bool = False,
 ) -> dict:
     if not validation_only and (output.exists() or output.is_symlink()):
         raise FileExistsError(f"Choose a new output directory: {output}.")
@@ -867,12 +868,13 @@ def train_body_words(
         dataset, parent, publisher_baseline, target_words, label_promotions,
     )
 
+    use_curated = curated_v4_grid or curated_v7_grid
     train_trials = [
-        _extract_trial(e, r, dataset, holistic_cache, include_replay=curated_v4_grid,
+        _extract_trial(e, r, dataset, holistic_cache, include_replay=use_curated,
                        target_words=target_words, label_promotions=label_promotions)
         for e, r in partitions["training"]
     ]
-    fit_trials = _augment_training_live_windows(train_trials) if curated_v4_grid else train_trials
+    fit_trials = _augment_training_live_windows(train_trials) if use_curated else train_trials
     val_trials = [
         _extract_trial(e, r, dataset, holistic_cache, include_replay=True,
                        target_words=target_words, label_promotions=label_promotions)
@@ -886,7 +888,14 @@ def train_body_words(
 
     # Hyperparameter & weight selection strictly on validation (never touching testing).
     candidates = []
-    if curated_v4_grid:
+    if curated_v7_grid:
+        grid = [
+            (c_reg, weights, 0.06, 0.06, 0.85, 0.25, pw, 2.0)
+            for c_reg in (0.40, 0.50, 0.80)
+            for pw in (1.5, 2.0, 2.5)
+            for weights in ((1.0, 0.9, 1.1, 1.1), (1.0, 1.0, 1.3, 1.2))
+        ]
+    elif curated_v4_grid:
         grid = [
             (c_reg, weights, wm, om, bp, q_scale, 1.5, 2.0)
             for q_scale, c_vals in ((0.0, (0.22, 0.30)), (0.15, (0.20,)), (0.20, (0.20,)), (0.25, (0.18,)))
@@ -915,9 +924,9 @@ def train_body_words(
             fit_trials, target_words=target_words, feature_set=feature_set,
             c_reg=c_reg, weights=weights, word_margin=wm, other_margin=om, balance_power=bp,
             quad_scale=q_scale, proto_weight=pw, proto_gamma=pg,
-            include_other_prototypes=curated_v4_grid, spatial_corroborated=curated_v4_grid,
+            include_other_prototypes=use_curated, spatial_corroborated=use_curated,
         )
-        calibrated = _calibrate_on_validation(raw, val_trials, strict_curated=curated_v4_grid)
+        calibrated = _calibrate_on_validation(raw, val_trials, strict_curated=use_curated)
         val_iso = _evaluate_body_model(calibrated, val_trials, stream=False)
         val_live = _evaluate_body_model(calibrated, val_trials, stream=True)
         val_pref = _evaluate_prefixes(calibrated, val_trials)
@@ -926,7 +935,9 @@ def train_body_words(
         macro_live = val_live["macro_f1"] if len(target_words) > 6 else sum(v["accuracy"] for v in val_live["per_word"].values()) / len(target_words)
         causal_pref_rate = val_pref["causal_live_accepted"] / max(1, val_pref["total_targets"])
         iso_pref_rate = val_pref["isolated_accepted"] / max(1, val_pref["total_targets"])
-        if curated_v4_grid:
+        if curated_v7_grid:
+            score = ((macro_live + macro_iso) - 0.04 * max(0, false_accepts - 6), -false_accepts, val_live["target_correct"] + val_iso["target_correct"], -c_reg)
+        elif curated_v4_grid:
             score = (-max(0, false_accepts - 8), macro_live + macro_iso, -false_accepts, val_live["target_correct"] + val_iso["target_correct"], -c_reg)
         else:
             score = (-false_accepts, 2.0 * macro_live + macro_iso - 2.0 * causal_pref_rate, -causal_pref_rate, -iso_pref_rate, -c_reg)
@@ -1089,6 +1100,7 @@ if __name__ == "__main__":
     cli.add_argument("--validation-only", action="store_true")
     cli.add_argument("--benchmark-media", action="store_true")
     cli.add_argument("--curated-v4", action="store_true")
+    cli.add_argument("--curated-v7", action="store_true")
     args = cli.parse_args()
     promotions = (
         dict(_parse_promotion(item) for item in args.promote)
@@ -1109,6 +1121,7 @@ if __name__ == "__main__":
         validation_only=args.validation_only,
         benchmark_media=args.benchmark_media,
         curated_v4_grid=args.curated_v4,
+        curated_v7_grid=args.curated_v7,
     )
     print("Selected:", result["selected_hyperparameters"])
     for key in ("validation_isolated", "validation_live_replay", "testing_isolated", "testing_live_replay"):

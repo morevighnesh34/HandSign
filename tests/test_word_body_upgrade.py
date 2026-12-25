@@ -25,7 +25,7 @@ from recognition.word_body_features import (
 )
 from recognition.word_body_model import (
     BODY_AWARE_WORD_PROFILE, DEFAULT_BODY_V2_MODEL, DEFAULT_BODY_V3_MODEL, DEFAULT_BODY_V5_MODEL,
-    DEFAULT_BODY_V6_MODEL, DEFAULT_BODY_WORD_MODEL, HAND_ACTIVE_FEATURES, HAND_PAIR_FEATURES,
+    DEFAULT_BODY_V6_MODEL, DEFAULT_BODY_V7_MODEL, DEFAULT_BODY_WORD_MODEL, HAND_ACTIVE_FEATURES, HAND_PAIR_FEATURES,
     BodyAwareWordModel, BodyWordDecision, ChannelExpert, default_body_word_model,
 )
 from recognition.word_recognition import DEFAULT_WORD_MODEL, WordModel, WordSegmenter, trim_active_word_bounds
@@ -718,12 +718,13 @@ def test_body_aware_word_model_scales_and_rejects_modality_conflict(tmp_path, mo
     decision = model.predict_features(conflict_feat)
     assert decision.label is None and decision.reason == "word_modality_disagreement"
 
-    # default_body_word_model prefers v6 -> v5 -> v3 -> v2 -> v1 rollback chain.
+    # default_body_word_model prefers v7 -> v6 -> v5 -> v3 -> v2 -> v1 rollback chain.
     v1_dir = tmp_path / "v1"
     v2_dir = tmp_path / "v2"
     v3_dir = tmp_path / "v3"
     v5_dir = tmp_path / "v5"
     v6_dir = tmp_path / "v6"
+    v7_dir = tmp_path / "v7"
     v1_dir.mkdir()
     (v1_dir / "model.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr("recognition.word_body_model.DEFAULT_BODY_WORD_MODEL", v1_dir)
@@ -731,6 +732,7 @@ def test_body_aware_word_model_scales_and_rejects_modality_conflict(tmp_path, mo
     monkeypatch.setattr("recognition.word_body_model.DEFAULT_BODY_V3_MODEL", v3_dir)
     monkeypatch.setattr("recognition.word_body_model.DEFAULT_BODY_V5_MODEL", v5_dir)
     monkeypatch.setattr("recognition.word_body_model.DEFAULT_BODY_V6_MODEL", v6_dir)
+    monkeypatch.setattr("recognition.word_body_model.DEFAULT_BODY_V7_MODEL", v7_dir)
     assert default_body_word_model() == v1_dir
     v2_dir.mkdir()
     (v2_dir / "model.json").write_text("{}", encoding="utf-8")
@@ -744,6 +746,9 @@ def test_body_aware_word_model_scales_and_rejects_modality_conflict(tmp_path, mo
     v6_dir.mkdir()
     (v6_dir / "model.json").write_text("{}", encoding="utf-8")
     assert default_body_word_model() == v6_dir
+    v7_dir.mkdir()
+    (v7_dir / "model.json").write_text("{}", encoding="utf-8")
+    assert default_body_word_model() == v7_dir
 
 
 def test_published_body_v2_artifact_metrics_and_rollback_models():
@@ -881,7 +886,8 @@ def test_body_v6_model_restores_yesterday_and_supports_all_18_words():
 
     if not (DEFAULT_BODY_V6_MODEL / "model.json").is_file():
         pytest.skip("Fitted body-aware v6 Word Mode artifact is optional.")
-    assert default_body_word_model() == DEFAULT_BODY_V6_MODEL
+    expected_default = DEFAULT_BODY_V7_MODEL if (DEFAULT_BODY_V7_MODEL / "model.json").is_file() else DEFAULT_BODY_V6_MODEL
+    assert default_body_word_model() == expected_default
     v6_model = WordModel.load(DEFAULT_BODY_V6_MODEL)
     assert isinstance(v6_model, BodyAwareWordModel)
     assert len(v6_model.labels) == 18
@@ -899,6 +905,34 @@ def test_body_v6_model_restores_yesterday_and_supports_all_18_words():
         assert "YESTERDAY" in report["target_words"]
         assert report["testing_isolated"]["target_accuracy"] >= 0.78
         assert report["testing_live_replay"]["target_accuracy"] >= 0.75
+
+
+def test_body_v7_model_multi_signer_metrics_and_rollbacks():
+    if not (DEFAULT_BODY_V7_MODEL / "model.json").is_file():
+        pytest.skip("Fitted body-aware v7 Word Mode artifact is optional.")
+    assert default_body_word_model() == DEFAULT_BODY_V7_MODEL
+    v7_model = WordModel.load(DEFAULT_BODY_V7_MODEL)
+    assert isinstance(v7_model, BodyAwareWordModel)
+    assert len(v7_model.labels) == 18
+    assert {"HELLO", "THANK YOU", "HELP", "SORRY", "GOOD MORNING", "WELCOME", "YESTERDAY", "NIGHT", "I", "YOU", "LOVE"} <= set(v7_model.labels)
+    assert tuple(v7_model.hand_active_expert.feature_names) == tuple(HAND_ACTIVE_V4_FEATURES)
+    assert v7_model.face_expert is not None
+    assert tuple(v7_model.face_expert.feature_names) == tuple(FACE_V3_FEATURES)
+    assert isinstance(WordModel.load(DEFAULT_BODY_V6_MODEL), BodyAwareWordModel)
+    assert isinstance(WordModel.load(DEFAULT_BODY_V5_MODEL), BodyAwareWordModel)
+
+    eval_path = DEFAULT_BODY_V7_MODEL / "evaluation.json"
+    assert eval_path.is_file()
+    report = json.loads(eval_path.read_text(encoding="utf-8"))
+    assert report["dataset_stats"]["vocabulary_size"] == 18
+    test_ids = {t["id"] for t in report["testing_videos"]}
+    val_ids = {t["take_id"] for t in report["validation_isolated"]["trials"]}
+    assert not (test_ids & val_ids)
+    assert report["testing_isolated"]["target_accuracy"] >= 0.75
+    assert report["testing_live_replay"]["target_accuracy"] >= 0.74
+    assert report["testing_isolated"]["false_accepts_other"] <= 6
+    assert report["testing_live_replay"]["false_accepts_other"] <= 6
+    assert report["testing_isolated"]["by_source"]["isl500"]["target_correct"] >= 24
 
 
 def test_continuous_lower_completion_waits_for_both_hands_and_occlusion_then_rearms_on_lift():

@@ -40,7 +40,7 @@ export function getRecommendedStreamProfile(isMobile: boolean): {
   maxFps: number;
 } {
   if (isMobile) {
-    return { maxWidth: 400, jpegQuality: 0.60, maxFps: 30 };
+    return { maxWidth: 400, jpegQuality: 0.58, maxFps: 30 };
   }
   return { maxWidth: 512, jpegQuality: 0.68, maxFps: 30 };
 }
@@ -228,6 +228,7 @@ export function createAsyncJpegEncoder(): AsyncJpegEncoder | null {
   let blobUrl: string | null = null;
   let nextId = 0;
   let consecutiveTimeouts = 0;
+  let consecutiveSlowFrames = 0;
   const pending = new Map<number, (buf: ArrayBuffer | null) => void>();
   let failed = false;
 
@@ -259,6 +260,7 @@ export function createAsyncJpegEncoder(): AsyncJpegEncoder | null {
       const dims = computeScaledDims(video, maxWidth);
       if (!dims) return null;
       try {
+        const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const bitmap = await createImageBitmap(video, {
           resizeWidth: dims.width,
           resizeHeight: dims.height,
@@ -274,9 +276,19 @@ export function createAsyncJpegEncoder(): AsyncJpegEncoder | null {
               }
               resolve(null);
             }
-          }, 700);
+          }, 240);
           pending.set(id, (buf) => {
             window.clearTimeout(watchdog);
+            const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
+            if (elapsed > 85) {
+              consecutiveSlowFrames += 1;
+              if (consecutiveSlowFrames >= 4) {
+                // Switch to direct scratch-canvas toBlob if Android WebView stalls createImageBitmap/Worker encode.
+                failed = true;
+              }
+            } else {
+              consecutiveSlowFrames = 0;
+            }
             resolve(buf);
           });
           worker!.postMessage({ id, bitmap, width: dims.width, height: dims.height, quality }, [bitmap]);

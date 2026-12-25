@@ -22,10 +22,13 @@ DEFAULT_BODY_V2_MODEL = model_path("trained", "word_signs_body_v2")
 DEFAULT_BODY_V3_MODEL = model_path("trained", "word_signs_body_v3")
 DEFAULT_BODY_V5_MODEL = model_path("trained", "word_signs_body_v5")
 DEFAULT_BODY_V6_MODEL = model_path("trained", "word_signs_body_v6")
+DEFAULT_BODY_V7_MODEL = model_path("trained", "word_signs_body_v7")
 
 
 def default_body_word_model() -> Path:
     """Return the preferred fitted body-aware Word Mode directory for live launch."""
+    if (DEFAULT_BODY_V7_MODEL / "model.json").is_file():
+        return DEFAULT_BODY_V7_MODEL
     if (DEFAULT_BODY_V6_MODEL / "model.json").is_file():
         return DEFAULT_BODY_V6_MODEL
     if (DEFAULT_BODY_V5_MODEL / "model.json").is_file():
@@ -82,27 +85,28 @@ class ChannelExpert:
         z = self.standardize(vector)
         x_in = np.concatenate([z, self.quad_scale * np.minimum(z * z, 16.0)]) if self.quad_scale > 0.0 else z
         logits = self.coef @ x_in + self.intercept
+        min_mse_by_cls: dict[str, float] = {}
+        for c in set(self.classes) | set(target_classes):
+            protos = self.prototypes.get(c)
+            if protos is not None and len(protos):
+                diffs = protos - z[None, :]
+                min_mse_by_cls[c] = float(np.min(np.mean(diffs * diffs, axis=1)))
         if self.proto_weight > 0.0:
-            proto_scores = np.empty(len(self.classes), dtype=float)
-            for idx, c in enumerate(self.classes):
-                protos = self.prototypes.get(c)
-                if protos is not None and len(protos):
-                    diffs = protos - z[None, :]
-                    proto_scores[idx] = -self.proto_gamma * float(np.min(np.mean(diffs * diffs, axis=1)))
-                else:
-                    proto_scores[idx] = -self.proto_gamma * 2.5
+            proto_scores = np.array(
+                [
+                    -self.proto_gamma * min_mse_by_cls[c]
+                    if c in min_mse_by_cls
+                    else -self.proto_gamma * 2.5
+                    for c in self.classes
+                ],
+                dtype=float,
+            )
             logits = logits + self.proto_weight * proto_scores
         log_probs_vec = _log_softmax(logits)
         class_idx = {c: i for i, c in enumerate(self.classes)}
         floor_log = float(np.min(log_probs_vec)) - 1.5
         log_probs = {c: float(log_probs_vec[class_idx[c]]) if c in class_idx else floor_log for c in target_classes}
-        ood = {}
-        for c in target_classes:
-            protos = self.prototypes.get(c)
-            if protos is not None and len(protos):
-                diffs = protos - z[None, :]
-                dists = np.sqrt(np.mean(diffs * diffs, axis=1))
-                ood[c] = float(np.min(dists))
+        ood = {c: float(np.sqrt(min_mse_by_cls[c])) for c in target_classes if c in min_mse_by_cls}
         return log_probs, ood
 
     def document(self) -> dict:

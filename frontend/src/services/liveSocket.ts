@@ -23,7 +23,7 @@ export class LiveRecognitionSocket {
   private heartbeatTimer: number | null = null;
   private pendingSeqs: Array<{ seq: number; sentAt: number }> = [];
   private autoSeq = 0;
-  private maxInFlight = 2;
+  private maxInFlight = 3;
   private lastConfig: Record<string, unknown> = {};
   private backendUrl?: string;
   private callbacks: LiveSocketCallbacks;
@@ -149,9 +149,9 @@ export class LiveRecognitionSocket {
 
   public canSendFrame(): boolean {
     if (!this.isConnected() || !this.ws) return false;
-    if (this.ws.bufferedAmount > 128 * 1024) return false;
+    if (this.ws.bufferedAmount > 192 * 1024) return false;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    this.pendingSeqs = this.pendingSeqs.filter((item) => now - item.sentAt <= 320);
+    this.pendingSeqs = this.pendingSeqs.filter((item) => now - item.sentAt <= 280);
     return this.pendingSeqs.length < this.maxInFlight;
   }
 

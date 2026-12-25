@@ -30,6 +30,7 @@ RUNTIME_MODEL_DIRS = (
     "dynamic_jz_v1",
     "static_numbers_v1",
     "static_signs",
+    "word_signs_body_v7",
     "word_signs_body_v6",
     "word_signs_body_v5",
     "word_signs_body_v3",
@@ -125,6 +126,12 @@ def build_sidecar(
 
     dist_dir = build_root / "sidecar"
     work_dir = build_root / "pyinstaller"
+    packaged_dir = dist_dir / "handsign-backend"
+    # Clear prior staging directories explicitly so PyInstaller COLLECT cannot leave stale bundles behind.
+    if packaged_dir.exists():
+        shutil.rmtree(packaged_dir)
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
     dist_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -181,6 +188,11 @@ def build_sidecar(
             shutil.rmtree(target_dir)
         target_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(packaged_dir, target_dir)
+        for model_name in RUNTIME_MODEL_DIRS:
+            src_json = TRAINED_DIR / model_name / "model.json"
+            dst_json = target_dir / "_internal" / "model" / "trained" / model_name / "model.json"
+            if src_json.is_file() and not dst_json.is_file():
+                raise RuntimeError(f"Packaged Tauri backend is missing expected model: {dst_json}")
         print(f"Synced packaged backend to Tauri resources: {target_dir}", flush=True)
 
     elapsed = time.perf_counter() - t0
