@@ -259,6 +259,8 @@ def test_real_models_numbers_0_9_alphabet_a_z_dynamic_jz_and_word_v3():
 
     # Word Mode v3/v2
     wdir = default_body_word_model()
+    if not (wdir / "model.json").is_file():
+        pytest.skip("Local body-aware Word Mode artifact is unavailable.")
     wmodel = BodyAwareWordModel.load(wdir)
     w_tent = BodyWordDecision(None, "HELLO", 0.30, "WELCOME", 0.85, "word_unknown", "hands+face+body", confidence=0.62, modalities_used=("hands", "face", "body"), ood_distance=1.5)
     c_word = word_confidence_decision(w_tent, wmodel)

@@ -558,7 +558,10 @@ def test_live_window_landmark_toggle_body_status_and_rejection_details(monkeypat
 def test_kinematic_gate_blocks_spatial_hallucinations_like_food():
     from recognition.word_body_model import BodyAwareWordModel, default_body_word_model
 
-    model = BodyAwareWordModel.load(default_body_word_model())
+    model_path = default_body_word_model()
+    if not (model_path / "model.json").is_file():
+        pytest.skip("Local body-aware Word Mode artifact is unavailable.")
+    model = BodyAwareWordModel.load(model_path)
     if not model.face_expert or not model.body_expert:
         pytest.skip("Word model missing face/body experts")
 
@@ -829,35 +832,6 @@ def test_live_window_prints_multiword_accepted_labels(monkeypatch):
         wait_until(lambda: not win.live.busy)
         win.deleteLater()
         qapp.processEvents()
-
-
-def test_kinematic_gate_blocks_spatial_hallucinations_like_food():
-    from recognition.word_body_model import BodyAwareWordModel, default_body_word_model
-
-    model = BodyAwareWordModel.load(default_body_word_model())
-    if not model.face_expert or not model.body_expert:
-        pytest.skip("Word model missing face/body experts")
-
-    # Feed near-face resting/unrelated single-hand gesture while varying face & body prototypes toward FOOD/SCHOOL:
-    # Even if face+body match FOOD location, kinematic hands gate must block false positive prediction.
-    frames = _make_sign_sequence("SORRY")
-    feat = extract_body_aware_features(frames, aspect=0.75)
-    assert feat is not None
-    # Override ONLY hands summary vector with unrelated random noise (zero FOOD hand kinematics) while keeping SORRY face/body
-    from dataclasses import replace
-
-    bad_named = dict(feat.named_features or {})
-    for k in list(bad_named):
-        if k.startswith("hand_") or k.startswith("active_"):
-            bad_named[k] = -4.5 if ("bend" in k or "open" in k or "spread" in k or "vel" in k or "acc" in k) else 3.5
-    noisy_feat = replace(
-        feat,
-        hand_vector=np.full_like(feat.hand_vector, 2.5),
-        named_features=bad_named,
-    )
-    decision = model.predict_features(noisy_feat)
-    assert decision.label is None
-    assert decision.reason in ("word_modality_disagreement", "word_unknown", "word_control_match", "word_ambiguous")
 
 
 def test_body_v5_pointing_features_and_promoted_word_model():

@@ -73,6 +73,11 @@ def run_helper(rehearsal, *responses, selection=None, empty_argument=False):
     return result.returncode, result.stdout + result.stderr
 
 
+def require_project_venv():
+    if not (PROJECT / ".venv/Scripts/python.exe").is_file():
+        pytest.skip("Project virtual environment is required for the native preflight")
+
+
 def test_missing_items_are_reported_before_sample_prompt(rehearsal):
     (rehearsal / "ledgers/sessions.csv").unlink()
     (rehearsal / "results").rmdir()
@@ -110,12 +115,14 @@ def selection():
 
 
 def test_missing_recording_stops_before_replay(rehearsal, selection):
+    require_project_venv()
     code, output = run_helper(rehearsal, "take-a", "D", selection=selection)
     assert code == 1
     assert "No original found" in output and "MOCK CLI" not in output
 
 
 def test_unsupported_recording_stops_before_replay(rehearsal, selection):
+    require_project_venv()
     (rehearsal / "media/take-a.txt").touch()
     code, output = run_helper(rehearsal, "take-a", "D", selection=selection)
     assert code == 1

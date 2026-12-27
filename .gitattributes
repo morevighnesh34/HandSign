@@ -1,0 +1,8 @@
+# Preserve checksum-verified model artifacts byte-for-byte across platforms.
+model/trained/**/*.json -text
+model/assets/*.task binary
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.pdf binary

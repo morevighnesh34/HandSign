@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 
+import av
 import cv2
 import numpy as np
 import pytest
@@ -20,6 +21,14 @@ import uvicorn
 from websockets.sync.client import connect as ws_connect
 
 from api.app import create_app
+from recognition.dynamic_jz import default_dynamic_model_path
+from recognition.live_confidence import DEFAULT_NUMBERS_V1_MODEL
+from recognition.word_body_model import default_body_word_model
+
+
+HAS_DYNAMIC_MODEL = (default_dynamic_model_path() / "model.json").is_file()
+HAS_NUMBERS_MODEL = (DEFAULT_NUMBERS_V1_MODEL / "model.json").is_file()
+HAS_WORD_MODEL = (default_body_word_model() / "model.json").is_file()
 
 
 def _free_port() -> int:
@@ -108,9 +117,10 @@ def test_health_capabilities_and_sessions_crud(tmp_path: Path) -> None:
         dyn = [item for item in caps["supported"]["letters"] if item["dynamic"]]
         assert {item["letter"] for item in dyn} == {"J", "Z"}
         assert len(caps["supported"]["numbers"]) == 10
-        assert caps["models"]["word"]["available"] is True
-        assert "HELLO" in caps["supported"]["words"]
-        assert "THANK YOU" in caps["supported"]["words"]
+        assert caps["models"]["word"]["available"] is HAS_WORD_MODEL
+        if HAS_WORD_MODEL:
+            assert "HELLO" in caps["supported"]["words"]
+            assert "THANK YOU" in caps["supported"]["words"]
         assert caps["confidence_states"] == ["CONFIRMED", "TENTATIVE", "UNCERTAIN", "UNKNOWN"]
 
         # History starts genuinely empty (no mock sessions).
@@ -155,9 +165,9 @@ def test_live_websocket_alphabet_numbers_word_and_error_handling(tmp_path: Path)
             ready = json.loads(ws.recv(timeout=10))
             assert ready["type"] == "ready"
             assert ready["models"]["alphabet_loaded"] is True
-            assert ready["models"]["dynamic_jz_loaded"] is True
-            assert ready["models"]["numbers_loaded"] is True
-            assert ready["models"]["word_loaded"] is True
+            assert ready["models"]["dynamic_jz_loaded"] is HAS_DYNAMIC_MODEL
+            assert ready["models"]["numbers_loaded"] is HAS_NUMBERS_MODEL
+            assert ready["models"]["word_loaded"] is HAS_WORD_MODEL
 
             # Blank frame -> safely reports NO_HAND.
             blank = np.zeros((240, 320, 3), dtype=np.uint8)
@@ -239,7 +249,7 @@ def test_live_websocket_alphabet_numbers_word_and_error_handling(tmp_path: Path)
             pred_word = json.loads(ws.recv(timeout=10))
             assert pred_word["mode"] == "word"
             assert pred_word["word_diagnostics"] is not None
-            assert pred_word["word_diagnostics"]["body_aware_active"] is True
+            assert pred_word["word_diagnostics"]["body_aware_active"] is HAS_WORD_MODEL
 
             # Invalid host camera index must send an error cleanly instead of crashing.
             ws.send(json.dumps({"type": "config", "source": "host", "camera_index": 99}))
@@ -299,10 +309,13 @@ def test_image_and_video_analysis_endpoints_and_tts(tmp_path: Path) -> None:
         vid_path = tmp_path / "clip.mp4"
         frame_bgr = cv2.imread(str(sample_img)) if sample_img.is_file() else blank
         h, w = frame_bgr.shape[:2]
-        writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (w, h))
-        for _ in range(10):
-            writer.write(frame_bgr)
-        writer.release()
+        with av.open(str(vid_path), "w") as container:
+            stream = container.add_stream("mpeg4", rate=15)
+            stream.width, stream.height, stream.pix_fmt = w, h, "yuv420p"
+            video_frame = av.VideoFrame.from_ndarray(frame_bgr, format="bgr24")
+            for _ in range(10):
+                container.mux(stream.encode(video_frame))
+            container.mux(stream.encode())
 
         code, started = _multipart_upload(
             f"{base_url}/api/analyze/video",
