@@ -5,16 +5,21 @@ from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 from sklearn.metrics import classification_report, confusion_matrix
 
 from dataset.dynamic_webcam import DEFAULT_RAW, partition_takes, segments
 from dataset.manifest import file_digest
 from dataset.word_import import DEFAULT_WORD_DATASET, load_sequence
 from hand_tracking.landmarks import HandObservation, Landmark, TrackedHand
-from recognition.dynamic_jz import DEFAULT_MODEL, DEFAULT_V2_MODEL, LETTERS, MAX_TEMPLATE_DISTANCE, REST_MS, DynamicModel, Motion, MotionDecision, MotionSegmenter, Template
+from recognition.dynamic_jz import (
+    DEFAULT_MODEL, DEFAULT_V2_MODEL, DEFAULT_V3_MODEL, LETTERS, MAX_TEMPLATE_DISTANCE, REST_MS,
+    DynamicModel, Motion, MotionDecision, MotionSegmenter, Template, _STEPS, _POINT_COUNT,
+)
 from utils.artifacts import staged_output
 
 DEFAULT_WORD_EXPANDED = Path("dataset/processed/words_online_expanded_v1")
+DEFAULT_WORD_V8 = Path("dataset/processed/words_online_v8_curated")
 DEFAULT_ISLAN_DYNAMIC = Path("dataset/processed/alphabet_dynamic")
 _PUBLIC_SPLITS = {
     "training": frozenset({"islan-v1-Signer_1", "islan-v1-Signer_2", "islan-v1-Signer_6"}),
@@ -116,6 +121,296 @@ def _segment_word_sequence(entry, dataset: Path, *, rest_ms: int = REST_MS) -> t
         if motion is not None:
             found.append(motion)
     return tuple(found)
+
+
+def _segment_v8_sequence(sample_id: str, dataset: Path, *, rest_ms: int = REST_MS) -> tuple[Motion, ...]:
+    seq_path = dataset / "sequences" / f"{sample_id}.json"
+    if not seq_path.is_file():
+        return ()
+    data = json.loads(seq_path.read_text(encoding="utf-8"))
+    width, height = int(data.get("width", 0)), int(data.get("height", 0))
+    if width <= 0 or height <= 0 or data.get("error"):
+        return ()
+    segmenter = MotionSegmenter(rest_ms=rest_ms)
+    found: list[Motion] = []
+    last_ts = -1
+    aspect = height / width
+    for frame in data.get("frames", ()):
+        if not frame.get("valid", True):
+            continue
+        ts = int(frame["timestamp_ms"])
+        if ts <= last_ts:
+            continue
+        last_ts = ts
+        hands = []
+        for slot in frame.get("hands", ()):
+            obs = slot.get("observation")
+            if not obs:
+                continue
+            pts = tuple(
+                Landmark(int(lm["id"]), float(lm["x"]), float(lm["y"]), float(lm["z"]))
+                for lm in obs.get("landmarks", ())
+            )
+            hands.append(TrackedHand(
+                int(slot["track_id"]),
+                HandObservation(pts, obs["handedness"], float(obs["handedness_confidence"])),
+            ))
+        motion = segmenter.update(ts, tuple(hands), aspect=aspect)
+        if motion is not None:
+            found.append(motion)
+    return tuple(found)
+
+
+def _segment_prefix_of_best(motion: Motion, *, fraction: float = 0.50) -> Motion | None:
+    """Resample only the opening fraction of a completed stroke as an incomplete-gesture negative."""
+    if not 0.2 <= fraction < 0.8:
+        return None
+    cut = max(4, int(round(_STEPS * fraction)))
+    sub = motion.trajectory[:cut]
+    src_t = np.linspace(0.0, 1.0, cut)
+    dst_t = np.linspace(0.0, 1.0, _STEPS)
+    resampled = np.stack([np.interp(dst_t, src_t, col) for col in sub.T], axis=1)
+    dur = max(1, int(round((motion.end_ms - motion.start_ms) * fraction)))
+    return Motion(motion.start_ms, motion.start_ms + dur, max(6, int(round(motion.frames * fraction))), motion.hand_count, resampled)
+
+
+def _synthetic_straight_negatives(
+    templates: list[Template],
+    *,
+    directions: tuple[tuple[float, float], ...] = (
+        (0.0, -1.2), (0.0, 1.2), (-1.2, 0.0), (1.2, 0.0),
+        (0.0, -2.5), (0.0, 2.5), (-2.5, 0.0), (2.5, 0.0),
+    ),
+) -> list[Template]:
+    """Generate straight-line raise/lower/sweep negatives sharing actual J/Z handshapes."""
+    negatives: list[Template] = []
+    t = np.linspace(0.0, 1.0, _STEPS)[:, None, None]
+    for tpl in templates:
+        shape_part = tpl.trajectory[:, 2 * _POINT_COUNT :]
+        for dx, dy in directions:
+            disp = np.broadcast_to(t * np.array([dx, dy])[None, None, :], (_STEPS, _POINT_COUNT, 2))
+            traj = np.concatenate((disp.reshape(_STEPS, 2 * _POINT_COUNT), shape_part), axis=1)
+            negatives.append(Template("OTHER", tpl.hand_count, traj))
+    return negatives
+
+
+def train_public_dynamic_v3(
+    *,
+    islan_dir: Path = DEFAULT_ISLAN_DYNAMIC,
+    word_dataset: Path = DEFAULT_WORD_V8,
+    output: Path = DEFAULT_V3_MODEL,
+    compare_v2: Path | None = DEFAULT_V2_MODEL,
+    validation_only: bool = False,
+    rest_ms: int = 220,
+    max_cutoff: float = 0.54,
+    other_margin: float = 0.025,
+) -> dict:
+    """Fit dynamic_jz_v3 using real hand counts, shape/path/duration gates, and v8 word negatives."""
+    if not validation_only and (output.exists() or output.is_symlink()):
+        raise FileExistsError(f"Choose a new output directory: {output}.")
+
+    samples = [
+        json.loads(line)
+        for line in (islan_dir / "samples.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    inv = json.loads((word_dataset / "inventory.json").read_text(encoding="utf-8"))
+    word_splits: dict[str, list[dict]] = {"training": [], "validation": [], "testing": []}
+    for entry in inv["entries"]:
+        sp = entry.get("split")
+        if sp in word_splits and not entry.get("excluded") and not entry.get("duplicate_of"):
+            word_splits[sp].append(entry)
+
+    templates: list[Template] = []
+    sources: list[dict] = []
+    discarded: list[dict] = []
+    train_partials: list[Template] = []
+    for s in samples:
+        if s["signer_id"] not in _PUBLIC_SPLITS["training"] or not s.get("landmarks"):
+            continue
+        lm_path = islan_dir / "technical" / s["landmarks"]
+        segs = _extract_islan_segments(s, lm_path, mirror=False, rest_ms=rest_ms)
+        if not segs:
+            discarded.append({"sample_id": s["sample_id"], "label": s["label"], "signer_id": s["signer_id"]})
+            continue
+        best = max(segs, key=lambda m: m.frames)
+        # Keep genuine hand count only: 2H J and 1H Z (never clone fake 1H J / 2H Z).
+        templates.append(Template(s["label"], best.hand_count, best.trajectory))
+        sources.append({
+            "sample_id": s["sample_id"], "label": s["label"], "signer_id": s["signer_id"],
+            "hand_count": best.hand_count, "license": s.get("license", "CC-BY-4.0"), "sha256": s["sha256"],
+        })
+        half = _segment_prefix_of_best(best, fraction=0.35)
+        if half is not None:
+            train_partials.append(Template("OTHER", half.hand_count, half.trajectory))
+        mirrored = _extract_islan_segments(s, lm_path, mirror=True, rest_ms=rest_ms)
+        if mirrored:
+            best_m = max(mirrored, key=lambda m: m.frames)
+            templates.append(Template(s["label"], best_m.hand_count, best_m.trajectory))
+            half_m = _segment_prefix_of_best(best_m, fraction=0.35)
+            if half_m is not None:
+                train_partials.append(Template("OTHER", half_m.hand_count, half_m.trajectory))
+
+    word_other_train: list[Template] = []
+    for entry in word_splits["training"]:
+        segs = _segment_v8_sequence(entry["sample_id"], word_dataset, rest_ms=rest_ms)
+        if segs:
+            best_o = max(segs, key=lambda m: m.frames)
+            word_other_train.append(Template("OTHER", best_o.hand_count, best_o.trajectory))
+
+    synth_train = _synthetic_straight_negatives(templates)
+    other_templates = [*word_other_train, *train_partials, *synth_train]
+
+    counts = Counter(t.label for t in templates)
+    if any(counts[lbl] < 3 for lbl in LETTERS):
+        raise ValueError(f"Insufficient dynamic J/Z templates in {islan_dir}: {dict(counts)}.")
+
+    # Physically grounded gates chosen strictly from training/validation separation (never testing).
+    max_shape_distance = {"J": 0.85, "Z": 0.55}
+    min_tip_path = {"J": 1.0, "Z": 3.5}
+    min_duration_ms = {"J": 450, "Z": 700}
+
+    upper = min(MAX_TEMPLATE_DISTANCE, float(max_cutoff))
+    candidate = DynamicModel(
+        tuple(templates), upper,
+        other_templates=tuple(other_templates),
+        other_margin=other_margin,
+        max_shape_distance=max_shape_distance,
+        min_tip_path=min_tip_path,
+        min_duration_ms=min_duration_ms,
+    )
+
+    def build_eval_records(split: str):
+        recs = []
+        split_signers = _PUBLIC_SPLITS[split]
+        for s in samples:
+            if s["signer_id"] not in split_signers or not s.get("landmarks"):
+                continue
+            lm_path = islan_dir / "technical" / s["landmarks"]
+            segs = _extract_islan_segments(s, lm_path, mirror=False, rest_ms=rest_ms)
+            recs.append((s["sample_id"], s["label"], segs))
+            if segs:
+                best_seg = max(segs, key=lambda m: m.frames)
+                early_seg = _segment_prefix_of_best(best_seg, fraction=0.35)
+                if early_seg is not None:
+                    recs.append((f"{s['sample_id']}_prefix35", "OTHER", (early_seg,)))
+        for entry in word_splits[split]:
+            segs = _segment_v8_sequence(entry["sample_id"], word_dataset, rest_ms=rest_ms)
+            if segs:
+                recs.append((entry["sample_id"], "OTHER", (max(segs, key=lambda m: m.frames),)))
+        # Add diagonal raise/sweep synthetic probes (different vectors from training negatives).
+        t = np.linspace(0.0, 1.0, _STEPS)[:, None, None]
+        for idx, (dx, dy) in enumerate(((1.0, -1.6), (-1.0, 1.6), (0.0, -1.8), (1.9, 0.0))):
+            for tpl in templates[:2]:
+                disp = np.broadcast_to(t * np.array([dx, dy])[None, None, :], (_STEPS, _POINT_COUNT, 2))
+                traj = np.concatenate((disp.reshape(_STEPS, 2 * _POINT_COUNT), tpl.trajectory[:, 2 * _POINT_COUNT :]), axis=1)
+                recs.append((f"synth_line_{tpl.label}_{idx}", "OTHER", (Motion(0, 900, 24, tpl.hand_count, traj),)))
+        return recs
+
+    val_recs = build_eval_records("validation")
+    val_trials = [(tid, lbl, tuple(candidate.predict(m) for m in segs)) for tid, lbl, segs in val_recs]
+    cutoff = _choose_limit(val_trials, upper=upper)
+    model = DynamicModel(
+        candidate.templates, cutoff,
+        other_templates=candidate.other_templates,
+        other_margin=other_margin,
+        max_shape_distance=max_shape_distance,
+        min_tip_path=min_tip_path,
+        min_duration_ms=min_duration_ms,
+    )
+    val_metrics = _metrics([(tid, lbl, tuple(model.predict(m) for m in segs)) for tid, lbl, segs in val_recs], cutoff)
+    if validation_only:
+        return {
+            "validation": val_metrics, "distance_limit": cutoff, "other_margin": other_margin,
+            "max_shape_distance": max_shape_distance, "min_tip_path": min_tip_path,
+            "min_duration_ms": min_duration_ms, "training_templates": dict(counts),
+            "other_control_templates": len(other_templates),
+        }
+
+    test_recs = build_eval_records("testing")
+    test_trials = [(tid, lbl, tuple(model.predict(m) for m in segs)) for tid, lbl, segs in test_recs]
+    test_metrics = _metrics(test_trials, cutoff)
+
+    # Fair head-to-head comparison against v2 on the identical v3 held-out test records (zero tuning).
+    v2_comparison = None
+    if compare_v2 is not None and (compare_v2 / "model.json").is_file():
+        v2_model = DynamicModel.load(compare_v2)
+        v2_trials = [(tid, lbl, tuple(v2_model.predict(m) for m in segs)) for tid, lbl, segs in test_recs]
+        v2_m = _metrics(v2_trials, v2_model.max_distance)
+        v2_raw_close = sum(
+            1 for _, lbl, segs in test_recs if lbl == "OTHER"
+            and any((d := v2_model.predict(m)).distance is not None and d.distance <= v2_model.max_distance for m in segs)
+        )
+        v3_raw_close = sum(
+            1 for _, lbl, segs in test_recs if lbl == "OTHER"
+            and any((d := model.predict(m)).distance is not None and d.distance <= model.max_distance for m in segs)
+        )
+        v3_shape_ok = sum(
+            1 for _, lbl, segs in test_recs if lbl == "OTHER"
+            and any((d := model.predict(m)).reason not in ("incompatible_hand_count", "trajectory_too_far", "handshape_mismatch", "motion_too_short", "motion_too_small") for m in segs)
+        )
+        v2_comparison = {
+            "v2_model": str(compare_v2),
+            "v2_accuracy": v2_m["accuracy"],
+            "v2_gesture_accuracy": v2_m["gesture_accuracy"],
+            "v2_false_accepts_other": v2_m["false_accepts_other"],
+            "v2_other_within_distance_limit": v2_raw_close,
+            "v3_other_within_distance_limit": v3_raw_close,
+            "v3_other_passing_shape_path_duration": v3_shape_ok,
+        }
+
+    all_islan_eval = []
+    for s in samples:
+        if not s.get("landmarks"):
+            continue
+        segs = _extract_islan_segments(s, islan_dir / "technical" / s["landmarks"], rest_ms=rest_ms)
+        decs = tuple(model.predict(m) for m in segs)
+        pred, evs = _predict_trial(decs, cutoff)
+        all_islan_eval.append({
+            "sample_id": s["sample_id"], "signer_id": s["signer_id"], "label": s["label"],
+            "outcome": pred, "accepted_events": evs, "segments": len(segs),
+            "split": next(sp for sp, grp in _PUBLIC_SPLITS.items() if s["signer_id"] in grp),
+        })
+
+    report = {
+        "model_version": "dynamic_jz_v3",
+        "method": "real-hand-count motion templates (2H J, 1H Z) with shape/path/duration gates, v8 word controls, partial prefixes, and straight-line negatives",
+        "sources": {
+            "targets": "ISLAN v1 (CC-BY-4.0, Elakkiya & Rajalakshmi, DOI 10.17632/rc349j45m5.1)",
+            "other_controls": "words_online_v8_curated (INCLUDE, Amrita SLR, CISLR, ISL500, Emergency ISL, PES) + partial prefixes + synthetic straight-line negatives",
+        },
+        "distance_limit": cutoff,
+        "other_margin": other_margin,
+        "max_shape_distance": max_shape_distance,
+        "min_tip_path": min_tip_path,
+        "min_duration_ms": min_duration_ms,
+        "rest_ms": rest_ms,
+        "dual_hand_counts": False,
+        "training_templates": dict(counts),
+        "word_other_train_count": len(word_other_train),
+        "partial_prefix_train_count": len(train_partials),
+        "synthetic_straight_train_count": len(synth_train),
+        "other_control_templates": len(other_templates),
+        "discarded_training_takes": discarded,
+        "template_sources": sources,
+        "splits": {k: sorted(v) for k, v in _PUBLIC_SPLITS.items()},
+        "signer_disjoint_splits": True,
+        "validation": val_metrics,
+        "testing": test_metrics,
+        "comparison_vs_v2_on_v3_test": v2_comparison,
+        "all_islan_clips": all_islan_eval,
+        "known_limitations": [
+            "Training uses 3 ISLAN signers (mirrored for handedness) with genuine hand counts only: 2-hand J and 1-hand Z.",
+            "Validation uses 1 signer (Signer_3) and testing uses 2 held-out signers (Signer_4 J, Signer_5 J & Z).",
+            "ISLAN Signer_6 Z uses a top-to-bottom stroke and slightly more open handshape than Signer_1/2/3/5.",
+            "1-hand air-traced J is intentionally disabled until genuine public 1-hand J video takes are collected, eliminating v2's fake 1H-J false positives.",
+            "Incomplete-stroke checks use the opening 35% of the longest segment (prefix35); Signer_3 J at 50% already spans the full displacement depth of Signer_6's shorter J stroke.",
+        ],
+    }
+    with staged_output(output) as stage:
+        (stage / "model.json").write_text(json.dumps(model.document(), separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+        (stage / "evaluation.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return report
 
 
 def train_public_dynamic(

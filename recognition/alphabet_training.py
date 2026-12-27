@@ -21,7 +21,9 @@ from utils.artifacts import staged_output
 
 DEFAULT_MODEL = model_path("trained", "static_alphabet_v1")
 DEFAULT_V2_MODEL = model_path("trained", "static_alphabet_v2")
+DEFAULT_V3_MODEL = model_path("trained", "static_alphabet_v3")
 DEFAULT_EXTRA_STATIC = Path("dataset/processed/alphabet_static")
+DEFAULT_EXTRA_V3_CACHE = Path("dataset/processed/alphabet_online_v3_features")
 _EXTRA_STATIC_SOURCES = ("multimodal", "islan")
 CANDIDATE_DEPTHS = (12, 20, None)
 PROVISIONAL_CLASSES = ("J", "Z")
@@ -220,8 +222,8 @@ def train_alphabet(*, dataset: Path = DEFAULT_DATASET, archive: Path = DEFAULT_A
     if not 0 <= seed < 2**32 or workers < 1:
         raise ValueError("Use a seed between 0 and 4294967295 and a positive worker count.")
     data = load_realsign(dataset, archive)
-    training = load_features(data, "training", cache, detector_model, workers)
-    validation = load_features(data, "validation", cache, detector_model, workers)
+    training = _load_realsign_partition_for_v3(data, "training", cache, detector_model, workers)
+    validation = _load_realsign_partition_for_v3(data, "validation", cache, detector_model, workers)
     train_x, train_y = _usable_rows(training, "training")
     val_x, val_y = _usable_rows(validation, "validation")
     counts = Counter(train_y.tolist())
@@ -327,8 +329,8 @@ def train_alphabet_v2(
     if not 0 <= seed < 2**32 or workers < 1:
         raise ValueError("Use a seed between 0 and 4294967295 and a positive worker count.")
     data = load_realsign(dataset, archive)
-    training = load_features(data, "training", cache, detector_model, workers)
-    validation = load_features(data, "validation", cache, detector_model, workers)
+    training = _load_realsign_partition_for_v3(data, "training", cache, detector_model, workers)
+    validation = _load_realsign_partition_for_v3(data, "validation", cache, detector_model, workers)
     train_x, train_y = _usable_rows(training, "training")
     val_x, val_y = _usable_rows(validation, "validation")
     train_hands = training.hands[training.usable]
@@ -421,6 +423,291 @@ def train_alphabet_v2(
             "testing": testing_report,
             "testing_cache_sha256": testing_cache_sha256,
             "comparison_vs_v1": _baseline_comparison(compare_v1, testing_report, testing_cache_sha256),
+            "manual_review_status_counts": {
+                split: dict(Counter(sample.manual_review_status for sample in samples))
+                for split, samples in data.partitions.items()
+            },
+        }
+        (staged / "evaluation.json").write_text(
+            json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8",
+        )
+    return report
+
+
+def _load_extra_v3_cache(
+    extra_v3_cache: Path | None,
+    blocked_hashes: frozenset[str],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Load deduplicated online v3 training features and held-out akritRihal test benchmark."""
+    empty_x = np.empty((0, len(TWO_HAND_COLUMNS)), dtype=np.float32)
+    empty_y = np.empty(0, dtype="<U1")
+    if extra_v3_cache is None or not (extra_v3_cache / "extra_train.npz").is_file():
+        return empty_x, empty_y, empty_x, empty_y, {}
+
+    tr = np.load(extra_v3_cache / "extra_train.npz", allow_pickle=False)
+    tr_x = np.asarray(tr["geometry"], dtype=np.float32)
+    tr_y = np.asarray(tr["labels"], dtype="<U1")
+    tr_h = np.asarray(tr["hands"], dtype=np.uint8)
+    tr_s = np.asarray(tr["sha256"])
+
+    te_x, te_y, te_s = empty_x, empty_y, np.empty(0, dtype=str)
+    ak_path = extra_v3_cache / "akrit_test.npz"
+    if ak_path.is_file():
+        te = np.load(ak_path, allow_pickle=False)
+        te_x = np.asarray(te["geometry"], dtype=np.float32)
+        te_y = np.asarray(te["labels"], dtype="<U1")
+        te_s = np.asarray(te["sha256"])
+
+    te_sha_set = frozenset(str(h) for h in te_s.tolist())
+    keep = np.asarray([
+        (str(h) not in blocked_hashes) and (str(h) not in te_sha_set)
+        for h in tr_s.tolist()
+    ], dtype=bool)
+    tr_x, tr_y, tr_h = tr_x[keep], tr_y[keep], tr_h[keep]
+
+    summary = {}
+    summary_path = extra_v3_cache / "summary.json"
+    if summary_path.is_file():
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary["kept_extra_train_after_dedup"] = int(len(tr_y))
+    summary["kept_extra_train_hands"] = dict(sorted(Counter(tr_h.tolist()).items()))
+    summary["akrit_test_rows"] = int(len(te_y))
+    return tr_x, tr_y, te_x, te_y, summary
+
+
+def _evaluate_cross_dataset(
+    model_or_loaded,
+    test_x: np.ndarray,
+    test_y: np.ndarray,
+    *,
+    is_loaded_json: bool = False,
+) -> dict | None:
+    if not len(test_y):
+        return None
+    present = tuple(sorted(set(test_y.tolist())))
+    if is_loaded_json:
+        pred = np.asarray([model_or_loaded.predict(model_or_loaded.columns, row).label for row in test_x])
+    else:
+        classes = np.asarray(CLASSES)
+        pred = classes[model_or_loaded.predict_proba(test_x).argmax(axis=1)]
+    correct = int(np.count_nonzero(test_y == pred))
+    return {
+        "samples": int(len(test_y)),
+        "classes": list(present),
+        "accuracy": correct / len(test_y),
+        "macro_f1": float(f1_score(test_y, pred, labels=present, average="macro", zero_division=0)),
+        "correct": correct,
+        "classification_report": classification_report(
+            test_y, pred, labels=present, output_dict=True, zero_division=0,
+        ),
+    }
+
+
+def _model_comparison_table(
+    compare_dir: Path | None,
+    testing_cache_sha256: str,
+    ak_x: np.ndarray,
+    ak_y: np.ndarray,
+) -> dict | None:
+    if compare_dir is None or not (compare_dir / "model.json").is_file():
+        return None
+    from recognition.classifier import StaticClassifier
+
+    eval_path = compare_dir / "evaluation.json"
+    out: dict = {"model": str(compare_dir)}
+    if eval_path.is_file():
+        ev = json.loads(eval_path.read_text(encoding="utf-8"))
+        if ev.get("testing_cache_sha256") == testing_cache_sha256:
+            out["realsign_accuracy"] = float(ev["testing"]["accuracy"])
+            out["realsign_macro_f1"] = float(
+                ev["testing"].get(
+                    "macro_f1",
+                    ev["testing"]["classification_report"]["macro avg"]["f1-score"],
+                )
+            )
+            out["realsign_per_letter_recall"] = {
+                ch: float(ev["testing"]["classification_report"][ch]["recall"]) for ch in CLASSES
+            }
+    if len(ak_y):
+        clf = StaticClassifier.load(compare_dir)
+        out["akrit_test"] = _evaluate_cross_dataset(clf, ak_x, ak_y, is_loaded_json=True)
+    return out
+
+
+def _load_realsign_partition_for_v3(
+    data, split: str, cache: Path, detector_model: Path, workers: int,
+) -> FeaturePartition:
+    """Use load_features first; if only unrelated source SHAs drifted, load the pinned NPZ after strict invariant checks."""
+    try:
+        return load_features(data, split, cache, detector_model, workers)
+    except ValueError as exc:
+        if "Feature cache does not match the inputs" not in str(exc):
+            raise
+        folder = cache / split
+        meta_path = folder / "cache.json"
+        npz_path = folder / "features.npz"
+        if not meta_path.is_file() or not npz_path.is_file():
+            raise
+        src = json.loads(meta_path.read_text(encoding="utf-8"))["source"]
+        ext = src["extractor"]
+        cur = extractor_identity(detector_model)
+        if (
+            src.get("partition_sha256") != data.input_sha256[f"{split}.csv"]
+            or src.get("archive_sha256") != data.archive_sha256
+            or ext.get("schema") != cur["schema"]
+            or ext.get("model_sha256") != cur["model_sha256"]
+            or (ext.get("mediapipe"), ext.get("opencv"), ext.get("numpy"), ext.get("mode"))
+            != (cur["mediapipe"], cur["opencv"], cur["numpy"], cur["mode"])
+        ):
+            raise
+        with np.load(npz_path, allow_pickle=False) as loaded:
+            return FeaturePartition(
+                data.partitions[split],
+                np.asarray(loaded["geometry"], dtype=np.float32),
+                np.asarray(loaded["hands"], dtype=np.uint8),
+                np.asarray(loaded["statuses"]),
+            )
+
+
+def train_alphabet_v3(
+    *,
+    dataset: Path = DEFAULT_DATASET,
+    archive: Path = DEFAULT_ARCHIVE,
+    cache: Path = DEFAULT_CACHE,
+    extra_static: Path | None = DEFAULT_EXTRA_STATIC,
+    extra_v3_cache: Path | None = DEFAULT_EXTRA_V3_CACHE,
+    output: Path = DEFAULT_V3_MODEL,
+    compare_v1: Path | None = DEFAULT_MODEL,
+    compare_v2: Path | None = DEFAULT_V2_MODEL,
+    seed: int = DEFAULT_SEED,
+    workers: int = 6,
+    detector_model: Path = HAND_MODEL_PATH,
+) -> dict:
+    """Fit static_alphabet_v3 combining RealSign, Multimodal v2, ISLAN, prathumarikeri, and akritRihal."""
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"Choose a new model directory: {output}.")
+    if not 0 <= seed < 2**32 or workers < 1:
+        raise ValueError("Use a seed between 0 and 4294967295 and a positive worker count.")
+
+    data = load_realsign(dataset, archive)
+    training = _load_realsign_partition_for_v3(data, "training", cache, detector_model, workers)
+    validation = _load_realsign_partition_for_v3(data, "validation", cache, detector_model, workers)
+    train_x, train_y = _usable_rows(training, "training")
+    val_x, val_y = _usable_rows(validation, "validation")
+    train_hands = training.hands[training.usable]
+
+    counts = Counter(train_y.tolist())
+    missing = [label for label in CLASSES if not counts[label]]
+    if missing:
+        raise ValueError(f"Training has no usable features for {', '.join(missing)}.")
+
+    pure_1h_classes = sorted(
+        label for label in CLASSES if float((train_hands[train_y == label] == 2).mean()) < _PURE_1H_MAX_2H_FRACTION
+    )
+    pure_1h_mask = (train_hands == 1) & np.isin(train_y, pure_1h_classes)
+    all_1h_mask = train_hands == 1
+
+    non_train_hashes = frozenset(
+        sample.sha256 for split in ("validation", "testing") for sample in data.partitions[split]
+    )
+    ext_x, ext_y, ext_sources = _load_extra_static_samples(extra_static, non_train_hashes)
+    v3_tr_x, v3_tr_y, ak_te_x, ak_te_y, v3_summary = _load_extra_v3_cache(extra_v3_cache, non_train_hashes)
+
+    # Mirror pure 1H extra rows as well to stay handedness-invariant across signers.
+    v3_1h_mask = np.isin(v3_tr_y, pure_1h_classes) & (v3_tr_x[:, -1] == 0)
+    ext_1h_mask = np.isin(ext_y, pure_1h_classes) & (ext_x[:, -1] == 0)
+    mirror_pure_x = _mirror_single_hand_features(np.vstack([train_x[pure_1h_mask], ext_x[ext_1h_mask], v3_tr_x[v3_1h_mask]]))
+    mirror_pure_y = np.concatenate([train_y[pure_1h_mask], ext_y[ext_1h_mask], v3_tr_y[v3_1h_mask]])
+    mirror_all_x = _mirror_single_hand_features(train_x[all_1h_mask])
+    mirror_all_y = train_y[all_1h_mask]
+
+    all_extra_x = np.vstack([ext_x, v3_tr_x]) if len(ext_x) or len(v3_tr_x) else np.empty((0, len(TWO_HAND_COLUMNS)), dtype=np.float32)
+    all_extra_y = np.concatenate([ext_y, v3_tr_y]) if len(ext_y) or len(v3_tr_y) else np.empty(0, dtype="<U1")
+
+    view1_x = np.vstack([train_x, mirror_pure_x, all_extra_x])
+    view1_y = np.concatenate([train_y, mirror_pure_y, all_extra_y])
+    view2_x = np.vstack([train_x, mirror_all_x, all_extra_x])
+    view2_y = np.concatenate([train_y, mirror_all_y, all_extra_y])
+
+    classes = np.asarray(CLASSES)
+    # Keep total trees compact (300) and min_samples_leaf=1..2 so model.json stays fast and manageable.
+    print(f"Fitting static_alphabet_v3 (view1={len(view1_y)}, view2={len(view2_y)}, realsign={len(train_y)}, akrit_test={len(ak_te_y)}).", flush=True)
+    forests = (
+        ExtraTreesClassifier(
+            n_estimators=140, max_depth=32, min_samples_leaf=1, max_features="sqrt",
+            class_weight="balanced", random_state=seed, n_jobs=workers,
+        ).fit(view1_x, np.searchsorted(classes, view1_y)),
+        ExtraTreesClassifier(
+            n_estimators=80, max_depth=30, min_samples_leaf=2, max_features=0.25,
+            class_weight="balanced", random_state=seed + 1, n_jobs=workers,
+        ).fit(view2_x, np.searchsorted(classes, view2_y)),
+        ExtraTreesClassifier(
+            n_estimators=80, max_depth=None, min_samples_leaf=1, max_features=0.35,
+            class_weight="balanced", random_state=seed + 2, n_jobs=workers,
+        ).fit(train_x, np.searchsorted(classes, train_y)),
+    )
+    ensemble = _BlendedExtraTrees(forests)
+    val_scores = ensemble.predict_proba(val_x)
+    val_predicted = classes[val_scores.argmax(axis=1)]
+    validation_report = _metrics(validation, val_y, val_predicted)
+    validation_report["raw_score_diagnostics"] = _score_cutoffs(val_scores, val_y == val_predicted)
+
+    augmented_counts = Counter(view1_y.tolist())
+    v3_limitations = (
+        "RealSign scores measure agreement with publisher labels (signer overlap unverified).",
+        "Independent akritRihal test set evaluates unseen-signer real-webcam generalization across 23 letters (missing H, J, V).",
+        "akritRihal HF dataset card does not specify an explicit license; prathumarikeri is the same image set as vaishnaviasonawane/Hemg/suneetpaul.",
+        "J and Z are provisional still-image classes; live motion J/Z is handled separately by dynamic_jz_v3.",
+        "The classifier is closed-set and its scores are uncalibrated. Unknown-pose handling is separate.",
+    )
+    metadata = {
+        "dataset_version": f"{data.version}+v3",
+        "source_provenance": data.publisher | {"archive_path": data.archive.as_posix(), "archive_sha256": data.archive_sha256},
+        "extra_static_sources": ext_sources,
+        "extra_v3_summary": v3_summary,
+        "input_sha256": data.input_sha256,
+        "fit_and_selection_cache_sha256": {
+            split: file_digest(cache / split / "features.npz") for split in ("training", "validation")
+        },
+        "feature_extractor": extractor_identity(detector_model),
+        "samples_per_class": {label: counts[label] for label in CLASSES},
+        "augmented_view1_samples_per_class": {label: augmented_counts[label] for label in CLASSES},
+        "pure_1h_mirrored_classes": pure_1h_classes,
+        "parameters": ensemble.get_params(),
+        "signer_independent": False,
+        "cross_dataset_eval": "akritRihal held-out test split (23 letters)",
+        "provisional_static_classes": list(PROVISIONAL_CLASSES),
+        "known_limitations": list(v3_limitations),
+    }
+    with staged_output(output) as staged:
+        _, verification_indices = np.unique(val_y, return_index=True)
+        loaded = write_static_model(
+            staged, ensemble, CLASSES, HAND_COUNTS, metadata, val_x[verification_indices], compact=True,
+        )
+        print("Evaluating static_alphabet_v3 on held-out RealSign testing & akritRihal test.", flush=True)
+        testing = _load_realsign_partition_for_v3(data, "testing", cache, detector_model, workers)
+        test_x, test_y = _usable_rows(testing, "testing")
+        test_predicted = np.asarray([loaded.predict(loaded.columns, row).label for row in test_x])
+        testing_report = _metrics(testing, test_y, test_predicted)
+        testing_cache_sha256 = file_digest(cache / "testing" / "features.npz")
+        akrit_report = _evaluate_cross_dataset(loaded, ak_te_x, ak_te_y, is_loaded_json=True)
+        v1_cmp = _model_comparison_table(compare_v1, testing_cache_sha256, ak_te_x, ak_te_y)
+        v2_cmp = _model_comparison_table(compare_v2, testing_cache_sha256, ak_te_x, ak_te_y)
+        report = {
+            "dataset_version": f"{data.version}+v3",
+            "model_version": "static_alphabet_v3",
+            "signer_independent": False,
+            "pure_1h_mirrored_classes": pure_1h_classes,
+            "extra_static_sources": ext_sources,
+            "extra_v3_summary": v3_summary,
+            "known_limitations": list(v3_limitations),
+            "training": training.coverage(),
+            "validation": validation_report,
+            "testing": testing_report,
+            "akrit_test": akrit_report,
+            "testing_cache_sha256": testing_cache_sha256,
+            "comparison_vs_v1": v1_cmp,
+            "comparison_vs_v2": v2_cmp,
             "manual_review_status_counts": {
                 split: dict(Counter(sample.manual_review_status for sample in samples))
                 for split, samples in data.partitions.items()

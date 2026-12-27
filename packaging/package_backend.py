@@ -24,8 +24,10 @@ REQUIRED_ASSETS = (
 
 # Runtime-only model bundles (excludes evaluation.json, old online baselines, and training caches).
 RUNTIME_MODEL_DIRS = (
+    "static_alphabet_v3",
     "static_alphabet_v2",
     "static_alphabet_v1",
+    "dynamic_jz_v3",
     "dynamic_jz_v2",
     "dynamic_jz_v1",
     "static_numbers_v1",

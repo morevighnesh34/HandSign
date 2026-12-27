@@ -17,12 +17,15 @@ PROMPTS = (*LETTERS, "OTHER")
 DEFAULT_MODEL = model_path("trained", "dynamic_jz_v1")
 _ORIGINAL_DEFAULT_MODEL = DEFAULT_MODEL
 DEFAULT_V2_MODEL = model_path("trained", "dynamic_jz_v2")
+DEFAULT_V3_MODEL = model_path("trained", "dynamic_jz_v3")
 
 
 def default_dynamic_model_path() -> Path:
-    """Return the active dynamic J/Z model directory, preferring v2 when locally fitted."""
+    """Return the active dynamic J/Z model directory, preferring v3, then v2, then v1."""
     if DEFAULT_MODEL != _ORIGINAL_DEFAULT_MODEL:
         return DEFAULT_MODEL
+    if (DEFAULT_V3_MODEL / "model.json").is_file():
+        return DEFAULT_V3_MODEL
     if (DEFAULT_V2_MODEL / "model.json").is_file():
         return DEFAULT_V2_MODEL
     return DEFAULT_MODEL
@@ -216,6 +219,20 @@ def _template_distance(expected: NDArray[np.float64], observed: NDArray[np.float
     return float(np.sqrt(error.mean()) + 0.30 * np.sqrt(error[-1].mean()))
 
 
+def _shape_distance(expected: NDArray[np.float64], observed: NDArray[np.float64]) -> float:
+    """Compute wrist-relative finger handshape RMS distance independent of translation."""
+    shape_offset = 2 * _POINT_COUNT
+    return float(np.sqrt(np.mean(((expected[:, shape_offset:] - observed[:, shape_offset:]) / 0.3) ** 2)))
+
+
+def motion_metrics(motion: Motion) -> tuple[int, float]:
+    """Return (duration_ms, max_index_or_pinky_tip_path_in_palm_scales) for a motion."""
+    disp = motion.trajectory[:, : 2 * _POINT_COUNT].reshape(_STEPS, _POINT_COUNT, 2)
+    step_paths = np.linalg.norm(np.diff(disp, axis=0), axis=2).sum(axis=0)
+    # _POINTS = (0=wrist, 4=thumb, 8=index, 12=middle, 16=ring, 20=pinky)
+    return int(motion.end_ms - motion.start_ms), float(max(step_paths[2], step_paths[5]))
+
+
 class DynamicModel:
     def __init__(
         self,
@@ -224,6 +241,9 @@ class DynamicModel:
         *,
         other_templates: tuple[Template, ...] = (),
         other_margin: float = 0.0,
+        max_shape_distance: dict[str, float] | None = None,
+        min_tip_path: dict[str, float] | None = None,
+        min_duration_ms: dict[str, int] | None = None,
     ) -> None:
         if not 0 <= max_distance <= MAX_TEMPLATE_DISTANCE or {item.label for item in templates} != set(LETTERS):
             raise ValueError("The dynamic model needs J and Z templates and a valid distance limit.")
@@ -237,14 +257,26 @@ class DynamicModel:
         self.max_distance = max_distance
         self.other_templates = other_templates
         self.other_margin = other_margin
+        self.max_shape_distance: dict[str, float] = {
+            k: float(v) for k, v in (max_shape_distance or {}).items()
+        }
+        self.min_tip_path: dict[str, float] = {
+            k: float(v) for k, v in (min_tip_path or {}).items()
+        }
+        self.min_duration_ms: dict[str, int] = {
+            k: int(v) for k, v in (min_duration_ms or {}).items()
+        }
 
     def predict(self, motion: Motion) -> MotionDecision:
         distances: dict[str, float] = {}
+        best_templates: dict[str, Template] = {}
         for item in self.templates:
             if item.hand_count != motion.hand_count:
                 continue
             distance = _template_distance(item.trajectory, motion.trajectory)
-            distances[item.label] = min(distance, distances.get(item.label, distance))
+            if item.label not in distances or distance < distances[item.label]:
+                distances[item.label] = distance
+                best_templates[item.label] = item
         ranked = sorted(distances, key=lambda label: (distances[label], label))
         if not ranked:
             return MotionDecision(None, None, None, None, None, "incompatible_hand_count")
@@ -252,6 +284,8 @@ class DynamicModel:
         second = ranked[1] if len(ranked) > 1 else None
         distance = distances[best]
         runner = distances.get(second) if second is not None else None
+        shape_dist = _shape_distance(best_templates[best].trajectory, motion.trajectory)
+        duration_ms, tip_path = motion_metrics(motion)
         other_dist = min(
             (_template_distance(item.trajectory, motion.trajectory)
              for item in self.other_templates if item.hand_count == motion.hand_count),
@@ -261,6 +295,12 @@ class DynamicModel:
             reason = "ambiguous_trajectory"
         elif distance > self.max_distance:
             reason = "trajectory_too_far"
+        elif best in self.max_shape_distance and shape_dist > self.max_shape_distance[best]:
+            reason = "handshape_mismatch"
+        elif best in self.min_duration_ms and duration_ms < self.min_duration_ms[best]:
+            reason = "motion_too_short"
+        elif best in self.min_tip_path and tip_path < self.min_tip_path[best]:
+            reason = "motion_too_small"
         elif other_dist is not None and distance + self.other_margin >= other_dist:
             reason = "unrelated_motion"
         else:
@@ -278,6 +318,12 @@ class DynamicModel:
                 {"label": item.label, "hand_count": item.hand_count, "trajectory": item.trajectory.tolist()}
                 for item in self.other_templates
             ]
+        if self.max_shape_distance:
+            doc["max_shape_distance"] = dict(sorted(self.max_shape_distance.items()))
+        if self.min_tip_path:
+            doc["min_tip_path"] = dict(sorted(self.min_tip_path.items()))
+        if self.min_duration_ms:
+            doc["min_duration_ms"] = dict(sorted(self.min_duration_ms.items()))
         return doc
 
     @classmethod
@@ -295,4 +341,7 @@ class DynamicModel:
             float(payload["max_distance"]),
             other_templates=other,
             other_margin=float(payload.get("other_margin", 0.0)),
+            max_shape_distance=payload.get("max_shape_distance"),
+            min_tip_path=payload.get("min_tip_path"),
+            min_duration_ms=payload.get("min_duration_ms"),
         )

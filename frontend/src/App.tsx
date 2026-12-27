@@ -1497,12 +1497,12 @@ export function HandSignStudioApp() {
 
   return (
     <div
-      className={`min-h-dvh-full flex ${activeTheme.bgPage} ${settings.reducedMotion ? 'reduced-motion' : ''} pt-safe`}
+      className={`min-h-dvh-full lg:h-dvh-full lg:overflow-hidden flex ${activeTheme.bgPage} ${settings.reducedMotion ? 'reduced-motion' : ''} pt-safe`}
     >
       {/* Mobile Sidebar Backdrop */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs lg:hidden"
+          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs lg:hidden hs-backdrop"
           onClick={() => setSidebarOpen(false)}
         />
       )}
@@ -1564,7 +1564,7 @@ export function HandSignStudioApp() {
                 <Video className="w-4 h-4 shrink-0" style={{ color: activePage === 'translate' ? accent.hexPrimary : undefined }} />
                 <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Live Translate</span>
               </span>
-              {cameraState === 'connected' && <span className={`w-2 h-2 rounded-full bg-emerald-500 ${sidebarCollapsed ? 'lg:hidden' : ''}`} />}
+              {cameraState === 'connected' && <span className={`w-2 h-2 rounded-full bg-emerald-500 hs-live-dot ${sidebarCollapsed ? 'lg:hidden' : ''}`} />}
             </button>
 
             <button
@@ -1742,7 +1742,7 @@ export function HandSignStudioApp() {
       </aside>
 
       {/* MAIN CONTENT SHELL */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 lg:h-dvh-full lg:overflow-y-auto">
         <header className={`sticky top-0 z-30 h-14 border-b ${activeTheme.bgSidebar} px-4 lg:px-7 flex items-center justify-between gap-3`}>
           <div className="flex items-center gap-2.5 min-w-0">
             <button
@@ -1777,7 +1777,7 @@ export function HandSignStudioApp() {
               }`}
               title="Fullscreen Camera (F)"
             >
-              <span className={`w-1.5 h-1.5 rounded-full ${cameraState === 'connected' ? 'bg-emerald-500' : 'bg-zinc-500'}`} />
+              <span className={`w-1.5 h-1.5 rounded-full ${cameraState === 'connected' ? 'bg-emerald-500 hs-live-dot' : 'bg-zinc-500'}`} />
               <Maximize2 className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Cam</span>
             </button>
@@ -1894,8 +1894,9 @@ export function HandSignStudioApp() {
           </div>
         )}
 
-        {/* Active Screen Viewport (padded cleanly for mobile bottom nav) */}
+        {/* Active Screen Viewport (padded cleanly for mobile bottom nav & taskbar clearance) */}
         <main className="flex-1 p-4 lg:p-7 pb-24 lg:pb-8 max-w-7xl w-full mx-auto">
+          <div key={activePage} className="hs-page-enter">
           {activePage === 'dashboard' && (
             <DashboardScreen
               theme={activeTheme}
@@ -2103,6 +2104,7 @@ export function HandSignStudioApp() {
           )}
 
           {activePage === 'help' && <HelpScreen theme={activeTheme} accent={accent} padCard={padCard} />}
+          </div>
         </main>
 
         {/* Mobile Bottom Navigation Bar (44px+ accessible touch targets, safe area) */}
@@ -2141,7 +2143,7 @@ export function HandSignStudioApp() {
             <div className="flex items-center gap-2 min-w-0">
               <span
                 className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                  cameraState === 'connected' ? 'bg-emerald-500' : 'bg-zinc-500'
+                  cameraState === 'connected' ? 'bg-emerald-500 hs-live-dot' : 'bg-zinc-500'
                 }`}
               />
               <span className="text-xs sm:text-sm font-semibold truncate">
@@ -2299,9 +2301,9 @@ export function HandSignStudioApp() {
 
       {/* QUICK SIGN REFERENCE DRAWER */}
       {quickRefOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex justify-end" onClick={() => setQuickRefOpen(false)}>
+        <div className="fixed inset-0 z-50 bg-black/50 flex justify-end hs-backdrop" onClick={() => setQuickRefOpen(false)}>
           <div
-            className={`w-full max-w-sm h-full border-l p-4 overflow-y-auto space-y-4 ${activeTheme.bgCard} hs-pop`}
+            className={`w-full max-w-sm h-full border-l p-4 overflow-y-auto space-y-4 ${activeTheme.bgCard} hs-drawer-right`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
@@ -2362,7 +2364,7 @@ export function HandSignStudioApp() {
       {/* COMMAND PALETTE (CTRL+K) */}
       {commandPaletteOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-start justify-center pt-16 p-4"
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-start justify-center pt-16 p-4 hs-backdrop"
           onClick={() => setCommandPaletteOpen(false)}
         >
           <div className={`w-full max-w-lg rounded-2xl border shadow-2xl overflow-hidden ${activeTheme.bgCard} hs-pop`} onClick={(e) => e.stopPropagation()}>
@@ -2407,7 +2409,7 @@ export function HandSignStudioApp() {
 
       {/* SHORTCUTS MODAL */}
       {shortcutsModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4" onClick={() => setShortcutsModalOpen(false)}>
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 hs-backdrop" onClick={() => setShortcutsModalOpen(false)}>
           <div className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl space-y-3 ${activeTheme.bgCard} hs-pop`} onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <span className="text-sm font-semibold">Keyboard Shortcuts</span>
@@ -2439,7 +2441,7 @@ export function HandSignStudioApp() {
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`pointer-events-auto rounded-xl border px-3.5 py-2.5 shadow-xl text-xs flex items-center gap-2.5 hs-pop ${activeTheme.bgCard}`}
+            className={`pointer-events-auto rounded-xl border px-3.5 py-2.5 shadow-xl text-xs flex items-center gap-2.5 hs-toast-in ${activeTheme.bgCard}`}
           >
             {t.type === 'success' ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />

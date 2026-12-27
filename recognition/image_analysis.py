@@ -100,9 +100,10 @@ class ImageAnalysisResult:
 
 
 def default_alphabet_image_model() -> Path:
-    v2 = LEGACY_STATIC_MODEL_PATH.with_name("static_alphabet_v2")
-    if (v2 / "model.json").is_file():
-        return v2
+    for name in ("static_alphabet_v3", "static_alphabet_v2", "static_alphabet_v1"):
+        candidate = LEGACY_STATIC_MODEL_PATH.with_name(name)
+        if (candidate / "model.json").is_file():
+            return candidate
     return LEGACY_STATIC_MODEL_PATH.with_name("static_alphabet_v1")
 
 

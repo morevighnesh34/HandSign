@@ -335,7 +335,7 @@ export function LiveTranslateScreen({
                   : isLivePending
                   ? 'border-zinc-500/35'
                   : ''
-              } ${padCard} space-y-4 transition-colors duration-150`}
+              } ${padCard} space-y-4 transition-[border-color,box-shadow] duration-200`}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className={`text-[10px] font-mono uppercase tracking-[0.12em] ${theme.textMuted}`}>
@@ -428,7 +428,7 @@ export function LiveTranslateScreen({
                         }`}
                       >
                         <div
-                          className={`h-full transition-all duration-150 ${
+                          className={`h-full transition-[width,background-color] duration-200 ease-out ${
                             isLivePending ? 'bg-zinc-400' : 'bg-amber-400'
                           }`}
                           style={{ width: `${promoPct}%` }}

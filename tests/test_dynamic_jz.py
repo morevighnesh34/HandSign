@@ -342,7 +342,7 @@ def test_live_motion_clears_stale_prediction_after_feedback_window():
 
 
 def test_single_finger_motion_and_default_v2_dynamic_model_support_both_hand_counts():
-    from recognition.dynamic_jz import DEFAULT_V2_MODEL, default_dynamic_model_path
+    from recognition.dynamic_jz import DEFAULT_V2_MODEL, DEFAULT_V3_MODEL, default_dynamic_model_path
 
     # Single-finger tracing (wrist stationary, index tip moving >= 0.42 tip speed) still triggers segmentation.
     seg = MotionSegmenter(rest_ms=220)
@@ -358,8 +358,53 @@ def test_single_finger_motion_and_default_v2_dynamic_model_support_both_hand_cou
     found = [seg.update(ts, hs, aspect=0.75) for ts, hs in frames_idx]
     assert any(m is not None for m in found)
 
+    if (DEFAULT_V3_MODEL / "model.json").is_file():
+        assert default_dynamic_model_path() == DEFAULT_V3_MODEL
+    elif (DEFAULT_V2_MODEL / "model.json").is_file():
+        assert default_dynamic_model_path() == DEFAULT_V2_MODEL
     if not (DEFAULT_V2_MODEL / "model.json").is_file():
         pytest.skip("Fitted dynamic_jz_v2 artifact is optional.")
-    assert default_dynamic_model_path() == DEFAULT_V2_MODEL
     v2 = DynamicModel.load(DEFAULT_V2_MODEL)
     assert {(t.label, t.hand_count) for t in v2.templates} >= {("J", 1), ("J", 2), ("Z", 1), ("Z", 2)}
+    assert not v2.max_shape_distance  # backwards compatibility with v2 schema
+
+
+def test_dynamic_jz_v3_gates_reject_false_positives_and_tighten_preview():
+    from recognition.dynamic_jz import DEFAULT_V3_MODEL, Motion, _POINT_COUNT, _STEPS
+    import numpy as np
+
+    if not (DEFAULT_V3_MODEL / "model.json").is_file():
+        pytest.skip("Fitted dynamic_jz_v3 artifact is optional.")
+    v3 = DynamicModel.load(DEFAULT_V3_MODEL)
+    assert {(t.label, t.hand_count) for t in v3.templates} == {("J", 2), ("Z", 1)}
+    assert v3.max_shape_distance and v3.min_tip_path and v3.min_duration_ms
+
+    # Wrong hand count: 1H J motion must be rejected instead of matching a fake clone.
+    j_tpl = next(t for t in v3.templates if t.label == "J")
+    d_1h_j = v3.predict(Motion(0, 1000, 25, 1, j_tpl.trajectory.copy()))
+    assert d_1h_j.label is None and d_1h_j.reason != "recognized"
+
+    # Too short duration: J template compressed to 300ms is rejected as motion_too_short.
+    d_short = v3.predict(Motion(0, 300, 12, 2, j_tpl.trajectory.copy()))
+    assert d_short.label is None and d_short.reason == "motion_too_short"
+
+    # Corrupted finger handshape on identical J trajectory is rejected as handshape_mismatch.
+    bad_shape = j_tpl.trajectory.copy()
+    bad_shape[:, 2 * _POINT_COUNT :] += 0.55
+    d_bad_shape = v3.predict(Motion(0, 1000, 25, 2, bad_shape))
+    assert d_bad_shape.label is None and d_bad_shape.reason == "handshape_mismatch"
+
+    # Straight-line raise/lower using actual J handshape must not be accepted.
+    t_axis = np.linspace(0.0, 1.0, _STEPS)[:, None, None]
+    for dx, dy in ((0.0, -1.5), (0.0, 1.5), (1.5, 0.0)):
+        disp = np.broadcast_to(t_axis * np.array([dx, dy])[None, None, :], (_STEPS, _POINT_COUNT, 2))
+        line_traj = np.concatenate((disp.reshape(_STEPS, 2 * _POINT_COUNT), j_tpl.trajectory[:, 2 * _POINT_COUNT :]), axis=1)
+        assert v3.predict(Motion(0, 900, 24, 2, line_traj)).label is None
+
+    # Preview candidate must NOT flash grey J/Z when predict() rejects the stroke.
+    motion_rec = live._LiveMotion(v3, diagnostics=False)
+    motion_rec.segmenter._track = 1
+    motion_rec.segmenter.preview_motion = lambda: Motion(0, 1000, 25, 2, bad_shape)  # type: ignore[method-assign]
+    assert motion_rec.preview_candidate() is None
+    motion_rec.segmenter.preview_motion = lambda: Motion(0, 1000, 25, 2, j_tpl.trajectory.copy())  # type: ignore[method-assign]
+    assert motion_rec.preview_candidate() == "J"

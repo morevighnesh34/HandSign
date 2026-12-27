@@ -10,7 +10,8 @@ from recognition.alphabet_data import CLASSES, PARTITIONS, ArchiveSample, Featur
 from recognition.classifier import StaticClassifier
 from recognition.live_models import LiveVocabulary, vocabulary_hand_counts
 from recognition.live_recognition import (
-    ALPHABET_MODEL_PATH, LEGACY_ALPHABET_MODEL_PATH, V2_ALPHABET_MODEL_PATH, load_alphabet_model,
+    ALPHABET_MODEL_PATH, LEGACY_ALPHABET_MODEL_PATH, V2_ALPHABET_MODEL_PATH, V3_ALPHABET_MODEL_PATH,
+    load_alphabet_model,
 )
 from recognition.sign_events import DYNAMIC_LETTERS, LiveSignStabilizer, SignEvent
 from recognition.static_features import TWO_HAND_COLUMNS
@@ -201,6 +202,41 @@ def test_train_alphabet_v2_uses_mirroring_and_preserves_split_separation(feature
     assert mirrored[0, fx_i] == pytest.approx(-float(sample[0, fx_i]))
 
 
+def test_train_alphabet_v3_dedups_and_cross_dataset_eval(feature_caches, tmp_path):
+    cache, batches, calls = feature_caches
+    v3_cache = tmp_path / "extra_v3"
+    v3_cache.mkdir()
+    train_batch = batches["training"]
+    val_sha = batches["validation"].samples[0].sha256
+    test_sha = batches["testing"].samples[0].sha256
+
+    extra_x = train_batch.geometry[:3].copy()
+    extra_y = np.asarray(["A", "B", "C"], dtype="<U1")
+    extra_h = train_batch.hands[:3].copy()
+    extra_s = np.asarray([val_sha, test_sha, f"{999999:064x}"])
+    np.savez(v3_cache / "extra_train.npz", geometry=extra_x, labels=extra_y, hands=extra_h, sha256=extra_s)
+
+    ak_x = train_batch.geometry[:2].copy()
+    ak_y = np.asarray(["A", "B"], dtype="<U1")
+    ak_s = np.asarray([f"{888881:064x}", f"{888882:064x}"])
+    np.savez(v3_cache / "akrit_test.npz", geometry=ak_x, labels=ak_y, hands=train_batch.hands[:2].copy(), sha256=ak_s)
+
+    output = tmp_path / "static_alphabet_v3"
+    assert main([
+        "train-alphabet", "--v3", "--output", str(output),
+        "--cache", str(cache), "--extra-static", str(tmp_path / "missing_extra"),
+        "--extra-v3-cache", str(v3_cache), "--workers", "1",
+    ]) == 0
+    assert calls == ["training", "validation", "testing"]
+    report = json.loads((output / "evaluation.json").read_text(encoding="utf-8"))
+    assert report["model_version"] == "static_alphabet_v3"
+    assert report["extra_v3_summary"]["kept_extra_train_after_dedup"] == 1
+    assert report["akrit_test"]["samples"] == 2
+    assert report["testing"]["accuracy"] == pytest.approx(1.0)
+    loaded = StaticClassifier.load(output)
+    assert loaded.classes == CLASSES
+
+
 def test_alphabet_stabilization_repetition_switching_gap_unknown_and_rollback(tmp_path, monkeypatch):
     import os
     from PySide6.QtWidgets import QApplication
@@ -218,7 +254,9 @@ def test_alphabet_stabilization_repetition_switching_gap_unknown_and_rollback(tm
     assert app_main.main(["--live-recognition", "--live-alphabet-model", str(LEGACY_ALPHABET_MODEL_PATH)]) == 0
     assert seen[0].alphabet_model == LEGACY_ALPHABET_MODEL_PATH
 
-    if (V2_ALPHABET_MODEL_PATH / "model.json").is_file():
+    if (V3_ALPHABET_MODEL_PATH / "model.json").is_file():
+        assert ALPHABET_MODEL_PATH == V3_ALPHABET_MODEL_PATH
+    elif (V2_ALPHABET_MODEL_PATH / "model.json").is_file():
         assert ALPHABET_MODEL_PATH == V2_ALPHABET_MODEL_PATH
 
     letters_map = vocabulary_hand_counts(LiveVocabulary.LETTERS, alphabet_ready=True)

@@ -764,8 +764,9 @@ pub fn run() {
                 WebviewUrl::App("index.html".into()),
             )
             .title("HandSign — ISL Studio")
-            .inner_size(1320.0, 860.0)
-            .min_inner_size(960.0, 640.0)
+            .inner_size(1200.0, 700.0)
+            .min_inner_size(800.0, 560.0)
+            .maximized(true)
             .resizable(true)
             .center()
             .on_permission_request(|_, kind| match kind {

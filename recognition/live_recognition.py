@@ -60,10 +60,13 @@ from video_processing.processor import FrameRate
 
 LEGACY_ALPHABET_MODEL_PATH = MODEL_PATH.with_name("static_alphabet_v1")
 V2_ALPHABET_MODEL_PATH = MODEL_PATH.with_name("static_alphabet_v2")
+V3_ALPHABET_MODEL_PATH = MODEL_PATH.with_name("static_alphabet_v3")
 
 
 def default_alphabet_model() -> Path:
-    """Return static_alphabet_v2 when trained, falling back to static_alphabet_v1."""
+    """Return static_alphabet_v3 when trained, falling back to v2, then v1."""
+    if (V3_ALPHABET_MODEL_PATH / "model.json").is_file():
+        return V3_ALPHABET_MODEL_PATH
     if (V2_ALPHABET_MODEL_PATH / "model.json").is_file():
         return V2_ALPHABET_MODEL_PATH
     return LEGACY_ALPHABET_MODEL_PATH
@@ -189,16 +192,14 @@ class _LiveMotion:
         return self.last_decision is not None and time_ms <= self._feedback_until
 
     def preview_candidate(self) -> str | None:
-        """Return J or Z when an in-progress dynamic stroke already resembles one cleanly."""
+        """Return J or Z only when an in-progress dynamic stroke passes all rejection gates."""
         if not self.segmenter.in_progress:
             return None
         motion = self.segmenter.preview_motion()
         if motion is None:
             return None
         dec = self.model.predict(motion)
-        if dec.candidate and dec.distance is not None and dec.distance <= self.model.max_distance * 1.35:
-            return dec.candidate
-        return None
+        return dec.label
 
     def temporal_snapshot(self) -> dict[str, object]:
         rows = self.segmenter._rows

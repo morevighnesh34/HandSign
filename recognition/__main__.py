@@ -38,14 +38,17 @@ def main(argv: list[str] | None = None) -> int:
     alphabet.add_argument("--archive", type=Path, help="Path to the original RealSign ZIP.")
     alphabet.add_argument("--cache", type=Path, help="Root of the partition feature caches.")
     alphabet.add_argument("--v2", action="store_true", help="Train the ExtraTrees ensemble (static_alphabet_v2).")
+    alphabet.add_argument("--v3", action="store_true", help="Train the expanded online A-Z ensemble (static_alphabet_v3).")
     alphabet.add_argument("--extra-static", type=Path, help="Optional processed CC-BY-4.0 alphabet_static directory.")
-    alphabet.add_argument("--output", type=Path, help="New model directory (default: static_alphabet_v1 or v2).")
+    alphabet.add_argument("--extra-v3-cache", type=Path, help="Optional alphabet_online_v3_features directory.")
+    alphabet.add_argument("--output", type=Path, help="New model directory (default: static_alphabet_v1, v2, or v3).")
     alphabet.add_argument("--workers", type=int, help="Extraction and forest workers (default: 6).")
     alphabet.add_argument("--seed", type=int, help="Forest random seed (default: 52).")
     dynamic = commands.add_parser("train-dynamic", help="Fit and evaluate J/Z motion templates from webcam sessions or public ISLAN.",
                                   argument_default=argparse.SUPPRESS)
     dynamic.add_argument("--raw", dest="root", type=Path, help="Confirmed dynamic webcam sessions.")
     dynamic.add_argument("--public", action="store_true", help="Fit signer-disjoint ISLAN J/Z with ISL OTHER controls.")
+    dynamic.add_argument("--v3", action="store_true", help="Fit dynamic_jz_v3 with real hand counts, shape/path/duration gates, and v8 word controls.")
     dynamic.add_argument("--validation-only", action="store_true", help="Validate public dynamic parameters without testing.")
     dynamic.add_argument("--output", type=Path, help="New motion model directory (default: dynamic_jz_v1).")
     words = commands.add_parser("train-words", help="Fit and evaluate Word Mode on reviewed public clips or webcam sessions.",
@@ -108,20 +111,29 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"Sample ID is missing from the feature CSV: {args.sample_id}.")
             result = asdict(model.predict(model.columns, rows[args.sample_id][1]))
         elif args.command == "train-alphabet":
-            from recognition.alphabet_training import train_alphabet, train_alphabet_v2
+            from recognition.alphabet_training import train_alphabet, train_alphabet_v2, train_alphabet_v3
 
             options = vars(args).copy()
             del options["command"]
+            use_v3 = options.pop("v3", False)
             use_v2 = options.pop("v2", False)
             with redirect_stdout(sys.stderr):
-                result = train_alphabet_v2(**options) if use_v2 else train_alphabet(**options)
+                if use_v3:
+                    result = train_alphabet_v3(**options)
+                elif use_v2:
+                    options.pop("extra_v3_cache", None)
+                    result = train_alphabet_v2(**options)
+                else:
+                    options.pop("extra_v3_cache", None)
+                    result = train_alphabet(**options)
         elif args.command == "train-dynamic":
-            from recognition.dynamic_training import train_dynamic, train_public_dynamic
+            from recognition.dynamic_training import train_dynamic, train_public_dynamic, train_public_dynamic_v3
 
             options = vars(args).copy()
             del options["command"]
+            use_v3 = options.pop("v3", False)
             if options.pop("public", False):
-                result = train_public_dynamic(**options)
+                result = train_public_dynamic_v3(**options) if use_v3 else train_public_dynamic(**options)
             else:
                 options.pop("validation_only", False)
                 result = train_dynamic(**options)

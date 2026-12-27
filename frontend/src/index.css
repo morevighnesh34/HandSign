@@ -24,39 +24,116 @@ body {
 @keyframes hsFadeUp {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translate3d(0, 8px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes hsScaleIn {
   from {
     opacity: 0;
-    transform: scale(0.975);
+    transform: scale3d(0.968, 0.968, 1);
   }
   to {
     opacity: 1;
-    transform: scale(1);
+    transform: scale3d(1, 1, 1);
+  }
+}
+
+@keyframes hsFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes hsSlideInRight {
+  from {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes hsToastIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale3d(0.97, 0.97, 1);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  }
+}
+
+@keyframes hsPulseRing {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
   }
 }
 
 .hs-enter {
-  animation: hsFadeUp 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: hsFadeUp 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+.hs-page-enter {
+  animation: hsFadeUp 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .hs-pop {
-  animation: hsScaleIn 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: hsScaleIn 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+.hs-backdrop {
+  animation: hsFadeIn 180ms ease-out both;
+}
+
+.hs-drawer-right {
+  animation: hsSlideInRight 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.hs-toast-in {
+  animation: hsToastIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.hs-live-dot {
+  animation: hsPulseRing 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .hs-press {
-  transition: transform 120ms ease, background-color 150ms ease, border-color 150ms ease, opacity 150ms ease;
+  transition: transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease, opacity 160ms ease;
+}
+
+.hs-press:hover:not(:disabled) {
+  transform: translate3d(0, -1px, 0);
 }
 
 .hs-press:active:not(:disabled) {
-  transform: scale(0.97);
+  transform: translate3d(0, 0, 0) scale(0.97);
+}
+
+.hs-card-hover {
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.hs-card-hover:hover {
+  transform: translate3d(0, -2px, 0);
 }
 
 .pb-safe {
@@ -84,8 +161,14 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .hs-enter,
+  .hs-page-enter,
   .hs-pop,
-  .hs-press {
+  .hs-backdrop,
+  .hs-drawer-right,
+  .hs-toast-in,
+  .hs-live-dot,
+  .hs-press,
+  .hs-card-hover {
     animation: none !important;
     transition: none !important;
     transform: none !important;

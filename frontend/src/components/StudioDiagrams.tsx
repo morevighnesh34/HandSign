@@ -86,6 +86,7 @@ export function ConfidenceDotMeterSVG({
           r={i < activeCount ? 2.7 : 1.7}
           fill={i < activeCount ? accentHex : 'currentColor'}
           opacity={i < activeCount ? 0.95 : 0.16}
+          className="transition-[opacity,fill,r] duration-200 ease-out"
         />
       ))}
     </svg>
